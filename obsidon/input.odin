@@ -68,6 +68,12 @@ get_mouse_delta :: proc() -> Vec2 {
 }
 
 // Mouse wheel movement since the last frame.
+// Text typed this frame (Unicode code points in order; '' for Backspace,
+// key repeat included). For text fields; keys are still polled as usual.
+get_typed_text :: proc() -> []rune {
+    return window.get_typed()
+}
+
 get_mouse_scroll :: proc() -> Vec2 {
     s := window.get_scroll()
     return Vec2{f64(s.x), f64(s.y)}

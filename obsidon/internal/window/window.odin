@@ -52,6 +52,8 @@ Window_State :: struct {
     mouse_delta:    Vec2, // window pixels this frame, y up
     mouse_position: Vec2, // virtual cursor, render buffer pixels, centred, y up
     scroll:         Vec2,
+    typed:          [64]rune, // text typed this frame ('' = backspace, key repeat included)
+    typed_count:    int,
     buffer_width:   u32,
     buffer_height:  u32,
     viewport:       [4]f32, // where the buffer is shown in the window: x, y, w, h
@@ -141,6 +143,8 @@ install_callbacks :: proc() {
     glfw.SetErrorCallback(glfw_error_callback)
     glfw.SetFramebufferSizeCallback(instance.window, on_framebuffer_size)
     glfw.SetScrollCallback(instance.window, on_scroll)
+    glfw.SetCharCallback(instance.window, on_char)
+    glfw.SetKeyCallback(instance.window, on_key)
 }
 
 cleanup :: proc() {
@@ -154,6 +158,7 @@ should_close :: proc() -> bool {
 
 poll_events :: proc() {
     instance.scroll = {}
+    instance.typed_count = 0
     glfw.PollEvents()
     refresh_keyboard()
     refresh_mouse_buttons()
@@ -195,6 +200,27 @@ on_framebuffer_size :: proc "c" (window: glfw.WindowHandle, width: c.int, height
     instance.window_width = u32(max(width, 0))
     instance.window_height = u32(max(height, 0))
     instance.resized = true
+}
+
+@(private)
+push_typed :: proc "contextless" (r: rune) {
+    if instance.typed_count < len(instance.typed) {
+        instance.typed[instance.typed_count] = r
+        instance.typed_count += 1
+    }
+}
+
+@(private)
+on_char :: proc "c" (window: glfw.WindowHandle, codepoint: rune) {
+    push_typed(codepoint)
+}
+
+@(private)
+on_key :: proc "c" (window: glfw.WindowHandle, key, scancode, action, mods: i32) {
+    // Backspace as text, so held-down repeats edit too (keys are polled elsewhere).
+    if key == glfw.KEY_BACKSPACE && (action == glfw.PRESS || action == glfw.REPEAT) {
+        push_typed('')
+    }
 }
 
 @(private)

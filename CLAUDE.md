@@ -95,6 +95,8 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   `instance`) so a newly loaded DLL can adopt it (`hot_reload_set_state`). Keep new engine state inside
   those structs, never in other package globals. Old DLLs stay loaded, so registered callbacks stay valid.
   GLFW callbacks are re-installed (`window.install_callbacks`).
+- **Text input**: `get_typed_text()` returns this frame's typed code points (GLFW char callback; Backspace
+  arrives as `''`, key repeat included). Keys are still polled; the buffer clears in `poll_events`.
 
 ## Shader builder rules (`obsidon/shader`)
 

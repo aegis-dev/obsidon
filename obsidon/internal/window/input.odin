@@ -65,6 +65,10 @@ get_scroll :: proc() -> Vec2 {
     return instance.scroll
 }
 
+get_typed :: proc() -> []rune {
+    return instance.typed[:instance.typed_count]
+}
+
 @(private)
 refresh_keyboard :: proc() {
     // GLFW reports an error for key codes below KEY_SPACE.
