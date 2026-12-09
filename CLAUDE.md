@@ -27,13 +27,16 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
 - `obsidon/internal/window/` (GLFW, input), `obsidon/internal/audio/`
 - `obsidon/internal/llm/` — LLM inference on the renderer's device (`renderer.get_device`): `gguf.odin` (GGUF
   reader), `quant.odin` (CPU dequantization, GPU weight layouts), `tokenizer.odin` (byte-level BPE, the Qwen2
-  pre-tokenizer written out by hand, special tokens, ChatML), `model.odin` (hyperparameters, weights in
+  pre-tokenizer written out by hand, special tokens, ChatML), `reference.odin` (CPU f32 forward pass, the
+  oracle for the GPU kernels), `model.odin` (hyperparameters, weights in
   one storage buffer per tensor), `llm.odin` (state, `read_buffer_blocking` for tests). Plan: the game's
   `docs/plans/Embedded LLM.md`
 - `obsidon/extensions/` — optional 2D gameplay helpers (transform, transform animations, collision)
 - `example/` — sample game
 - `examples/llm/` — LLM test bench (`--model=PATH --check`: load, print, verify the uploaded weights;
-  `--tokenize-test=examples/llm/tokenizer_qwen3.json`: tokens == llama.cpp's, recorded by `make_tokenizer_cases.py`)
+  `--tokenize-test=examples/llm/tokenizer_qwen3.json`: tokens == llama.cpp's, recorded by `make_tokenizer_cases.py`;
+  `--reference-test=examples/llm/reference_qwen3.json`: the CPU forward pass vs llama.cpp in f32, recorded by
+  `make_reference_cases.py`)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 
 ## Build / verify

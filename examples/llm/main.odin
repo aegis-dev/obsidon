@@ -9,6 +9,9 @@ package llm_bench
 // tensor back from the GPU and compares it with the file (upload / repacking).
 // --tokenize-test compares the tokenizer with llama.cpp's tokens recorded by
 // make_tokenizer_cases.py (tokenizer_qwen3.json) and checks the round trip.
+// --reference-test=FILE.json runs the CPU reference forward pass on llama.cpp's
+// greedy continuations (make_reference_cases.py, reference_qwen3.json) and
+// compares the log-probabilities of llama.cpp's top 5 tokens at every step.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -26,6 +29,7 @@ Bench_Scene :: struct {
     model_path:  string,
     check:       bool,
     tokenize_test: string,
+    reference_test: string,
     model:       ^obsidon.Llm_Model,
     failed:      bool,
 }
@@ -40,6 +44,8 @@ main :: proc() {
             scene.model_path = arg[len("--model="):]
         } else if arg == "--check" {
             scene.check = true
+        } else if strings.has_prefix(arg, "--reference-test=") {
+            scene.reference_test = arg[len("--reference-test="):]
         } else if strings.has_prefix(arg, "--tokenize-test=") {
             scene.tokenize_test = arg[len("--tokenize-test="):]
         }
@@ -81,6 +87,116 @@ bench_create :: proc(s: ^obsidon.Scene) {
     if scene.tokenize_test != "" && !tokenize_test(model, scene.tokenize_test) {
         scene.failed = true
     }
+    if scene.reference_test != "" && !reference_test(model, scene.reference_test) {
+        scene.failed = true
+    }
+}
+
+Reference_Step :: struct {
+    id:  obsidon.Llm_Token,
+    top: [][2]f64, // [token id, log-probability]
+}
+
+Reference_Case :: struct {
+    prompt:  string,
+    content: string,
+    steps:   []Reference_Step,
+}
+
+// Log-probabilities of every token from the logits.
+log_softmax :: proc(logits: []f32, out: []f64) {
+    best := f64(logits[0])
+    for v in logits {
+        best = max(best, f64(v))
+    }
+    sum: f64
+    for v in logits {
+        sum += math.exp(f64(v) - best)
+    }
+    log_sum := best + math.ln(sum)
+    for v, i in logits {
+        out[i] = f64(v) - log_sum
+    }
+}
+
+// Teacher forcing: the prompt, then llama.cpp's chosen tokens one by one; at
+// every step our log-probabilities of llama.cpp's top 5 tokens must agree.
+REFERENCE_TOLERANCE :: 0.01 // nats; the reference is llama.cpp in f32 (make_reference_cases.py)
+
+reference_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
+    data, err := os.read_entire_file(path, context.allocator)
+    if err != nil {
+        fmt.printfln("reference test: can't read %s", path)
+        return false
+    }
+    defer delete(data)
+    cases: []Reference_Case
+    if json.unmarshal(data, &cases) != nil {
+        fmt.printfln("reference test: %s is not valid", path)
+        return false
+    }
+    ref, ok := llm.reference_create(model, 512)
+    if !ok {
+        return false
+    }
+    defer llm.reference_destroy(ref)
+    logits := make([]f32, model.hp.n_vocab)
+    defer delete(logits)
+    lp := make([]f64, model.hp.n_vocab)
+    defer delete(lp)
+
+    start := time.now()
+    passes, steps_total, argmax_same, near_ties := 0, 0, 0, 0
+    worst: f64
+    ok_all := true
+    for c in cases {
+        prompt := obsidon.llm_tokenize(model, c.prompt, context.temp_allocator)
+        pos := 0
+        for tok in prompt {
+            llm.reference_forward(ref, tok, pos, logits)
+            pos += 1
+            passes += 1
+        }
+        ours := make([dynamic]obsidon.Llm_Token, context.temp_allocator)
+        case_worst: f64
+        for step, si in c.steps {
+            log_softmax(logits, lp)
+            best := 0
+            for i in 1..<len(lp) {
+                if lp[i] > lp[best] do best = i
+            }
+            append(&ours, obsidon.Llm_Token(best))
+            for t in step.top {
+                diff := abs(lp[int(t[0])] - t[1])
+                case_worst = max(case_worst, diff)
+            }
+            steps_total += 1
+            if obsidon.Llm_Token(best) == step.id {
+                argmax_same += 1
+            } else if len(step.top) >= 2 && step.top[0][1] - step.top[1][1] < REFERENCE_TOLERANCE {
+                near_ties += 1 // llama.cpp itself is undecided here
+            } else {
+                fmt.printfln("reference test: step %d picks %d, llama.cpp %d", si, best, step.id)
+                ok_all = false
+            }
+            if si + 1 < len(c.steps) {
+                llm.reference_forward(ref, step.id, pos, logits)
+                pos += 1
+                passes += 1
+            }
+        }
+        worst = max(worst, case_worst)
+        text := obsidon.llm_detokenize(model, ours[:], allocator = context.temp_allocator)
+        fmt.printfln("reference test: %d prompt tokens, %d steps, max log-prob diff %.4f: %q",
+            len(prompt), len(c.steps), case_worst, text)
+        if case_worst > REFERENCE_TOLERANCE {
+            ok_all = false
+        }
+    }
+    seconds := time.duration_seconds(time.since(start))
+    fmt.printfln("reference test: %s - %d / %d greedy picks same (%d near ties), max log-prob diff %.4f, %d passes in %.1f s (%.0f ms each)",
+        "PASS" if ok_all else "FAIL", argmax_same, steps_total, near_ties, worst, passes, seconds, seconds * 1000 / f64(passes))
+    return ok_all
 }
 
 Tokenizer_Case :: struct {
