@@ -12,6 +12,8 @@ package llm_bench
 // --reference-test=FILE.json runs the CPU reference forward pass on llama.cpp's
 // greedy continuations (make_reference_cases.py, reference_qwen3.json) and
 // compares the log-probabilities of llama.cpp's top 5 tokens at every step.
+// --gpu-test=FILE.json does the same with the GPU forward pass, and checks
+// batching (one batch == token by token, two sequences in one pass).
 
 import "core:encoding/json"
 import "core:fmt"
@@ -30,6 +32,7 @@ Bench_Scene :: struct {
     check:       bool,
     tokenize_test: string,
     reference_test: string,
+    gpu_test:       string,
     model:       ^obsidon.Llm_Model,
     failed:      bool,
 }
@@ -44,6 +47,8 @@ main :: proc() {
             scene.model_path = arg[len("--model="):]
         } else if arg == "--check" {
             scene.check = true
+        } else if strings.has_prefix(arg, "--gpu-test=") {
+            scene.gpu_test = arg[len("--gpu-test="):]
         } else if strings.has_prefix(arg, "--reference-test=") {
             scene.reference_test = arg[len("--reference-test="):]
         } else if strings.has_prefix(arg, "--tokenize-test=") {
@@ -90,6 +95,150 @@ bench_create :: proc(s: ^obsidon.Scene) {
     if scene.reference_test != "" && !reference_test(model, scene.reference_test) {
         scene.failed = true
     }
+    if scene.gpu_test != "" && !gpu_test(model, scene.gpu_test) {
+        scene.failed = true
+    }
+}
+
+GPU_TOLERANCE :: 0.02 // nats; the GPU keeps keys / values in f16
+
+// Prompt rows of one sequence, in passes of at most max_rows rows; returns
+// the logits after the last token.
+gpu_prefill :: proc(c: ^llm.Gpu_Context, tokens: []obsidon.Llm_Token, slot: int, first_pos := 0) -> []f32 {
+    logits: []f32
+    for start := 0; start < len(tokens); start += c.max_rows {
+        end := min(start + c.max_rows, len(tokens))
+        rows := make([]llm.Pass_Row, end - start, context.temp_allocator)
+        for i in start..<end {
+            rows[i - start] = {token = tokens[i], pos = first_pos + i, slot = slot}
+        }
+        outputs := []int{end - start - 1} if end == len(tokens) else nil
+        logits = llm.gpu_forward_blocking(c, rows, outputs)
+    }
+    return logits
+}
+
+max_abs_diff :: proc(a, b: []f32) -> f32 {
+    worst: f32
+    for i in 0..<min(len(a), len(b)) {
+        worst = max(worst, abs(a[i] - b[i]))
+    }
+    return worst
+}
+
+gpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
+    data, err := os.read_entire_file(path, context.allocator)
+    if err != nil {
+        fmt.printfln("gpu test: can't read %s", path)
+        return false
+    }
+    defer delete(data)
+    cases: []Reference_Case
+    if json.unmarshal(data, &cases) != nil {
+        fmt.printfln("gpu test: %s is not valid", path)
+        return false
+    }
+    c, ok := llm.gpu_context_create(model, max_rows = 64, slots = 2, n_ctx = 512)
+    if !ok {
+        return false
+    }
+    defer llm.gpu_context_destroy(c)
+    vocab := model.hp.n_vocab
+    lp := make([]f64, vocab)
+    defer delete(lp)
+    prompt_logits := make([][]f32, len(cases))
+    defer {
+        for l in prompt_logits do delete(l)
+        delete(prompt_logits)
+    }
+
+    ok_all := true
+    steps_total, argmax_same, near_ties := 0, 0, 0
+    worst: f64
+    prefill_tokens, decode_steps: int
+    prefill_seconds, decode_seconds: f64
+    for cs, ci in cases {
+        prompt := obsidon.llm_tokenize(model, cs.prompt, context.temp_allocator)
+        t0 := time.now()
+        logits := gpu_prefill(c, prompt, 0)
+        prefill_seconds += time.duration_seconds(time.since(t0))
+        prefill_tokens += len(prompt)
+        prompt_logits[ci] = slice_clone(logits)
+        pos := len(prompt)
+        ours := make([dynamic]obsidon.Llm_Token, context.temp_allocator)
+        case_worst: f64
+        for step, si in cs.steps {
+            log_softmax(logits, lp)
+            best := 0
+            for i in 1..<vocab {
+                if lp[i] > lp[best] do best = i
+            }
+            append(&ours, obsidon.Llm_Token(best))
+            for t in step.top {
+                case_worst = max(case_worst, abs(lp[int(t[0])] - t[1]))
+            }
+            steps_total += 1
+            if obsidon.Llm_Token(best) == step.id {
+                argmax_same += 1
+            } else if len(step.top) >= 2 && step.top[0][1] - step.top[1][1] < GPU_TOLERANCE {
+                near_ties += 1
+            } else {
+                fmt.printfln("gpu test: step %d picks %d, llama.cpp %d", si, best, step.id)
+                ok_all = false
+            }
+            if si + 1 < len(cs.steps) {
+                t1 := time.now()
+                logits = llm.gpu_forward_blocking(c, {{token = step.id, pos = pos, slot = 0}}, {0})
+                decode_seconds += time.duration_seconds(time.since(t1))
+                decode_steps += 1
+                pos += 1
+            }
+        }
+        worst = max(worst, case_worst)
+        fmt.printfln("gpu test: %d prompt tokens, %d steps, max log-prob diff %.4f: %q", len(prompt), len(cs.steps),
+            case_worst, obsidon.llm_detokenize(model, ours[:], allocator = context.temp_allocator))
+        if case_worst > GPU_TOLERANCE {
+            ok_all = false
+        }
+    }
+
+    // Batching: case 0's prompt one token per pass (slot 1) == one batch.
+    {
+        prompt := obsidon.llm_tokenize(model, cases[0].prompt, context.temp_allocator)
+        logits: []f32
+        for tok, i in prompt {
+            outputs := []int{0} if i == len(prompt) - 1 else nil
+            logits = llm.gpu_forward_blocking(c, {{token = tok, pos = i, slot = 1}}, outputs)
+        }
+        diff := max_abs_diff(logits, prompt_logits[0])
+        fmt.printfln("gpu test: token by token vs one batch: max logit diff %.6f", diff)
+        ok_all = ok_all && diff < 1e-3
+    }
+    // Two sequences in one pass: cases 2 (slot 0) and 3 (slot 1) == run alone.
+    if len(cases) >= 4 {
+        a := obsidon.llm_tokenize(model, cases[2].prompt, context.temp_allocator)
+        b := obsidon.llm_tokenize(model, cases[3].prompt, context.temp_allocator)
+        rows := make([dynamic]llm.Pass_Row, context.temp_allocator)
+        for tok, i in a do append(&rows, llm.Pass_Row{token = tok, pos = i, slot = 0})
+        for tok, i in b do append(&rows, llm.Pass_Row{token = tok, pos = i, slot = 1})
+        logits := llm.gpu_forward_blocking(c, rows[:], {len(a) - 1, len(a) + len(b) - 1})
+        da := max_abs_diff(logits[:vocab], prompt_logits[2])
+        db := max_abs_diff(logits[vocab:], prompt_logits[3])
+        fmt.printfln("gpu test: two sequences in one pass vs alone: max logit diff %.6f / %.6f", da, db)
+        ok_all = ok_all && da < 1e-3 && db < 1e-3
+    }
+
+    fmt.printfln("gpu test: %s - %d / %d greedy picks same (%d near ties), max log-prob diff %.4f",
+        "PASS" if ok_all else "FAIL", argmax_same, steps_total, near_ties, worst)
+    fmt.printfln("gpu test: prefill %.0f tokens/s, decode %.1f ms/token (blocking, one sequence, includes readback); KV + activations %d MB",
+        f64(prefill_tokens) / prefill_seconds, decode_seconds * 1000 / f64(max(decode_steps, 1)), c.gpu_bytes >> 20)
+    return ok_all
+}
+
+slice_clone :: proc(s: []f32) -> []f32 {
+    out := make([]f32, len(s))
+    copy(out, s)
+    return out
 }
 
 Reference_Step :: struct {

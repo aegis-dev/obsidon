@@ -853,7 +853,8 @@ report_shader_error :: proc(label: string, source: string, message: string) {
     log.panic(strings.to_string(sb))
 }
 
-@(private)
+// Compiles WGSL; panics with the line-numbered source on errors. Also used by
+// internal/llm for its compute kernels.
 create_module :: proc(source: string, label: string) -> wgpu.ShaderModule {
     push_error_scope()
     module := wgpu.DeviceCreateShaderModule(state.device, &wgpu.ShaderModuleDescriptor{
