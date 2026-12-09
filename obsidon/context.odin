@@ -22,6 +22,7 @@ import "core:strings"
 import "core:time"
 
 import "internal/audio"
+import "internal/llm"
 import "internal/renderer"
 import "internal/window"
 
@@ -175,6 +176,7 @@ shutdown :: proc() {
         core.current_scene = nil
     }
     destroy_cached_shaders()
+    llm.cleanup()
     audio.cleanup()
     renderer.cleanup()
     window.cleanup()

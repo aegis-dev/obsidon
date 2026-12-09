@@ -35,6 +35,7 @@ package obsidon
 import "core:log"
 
 import "internal/audio"
+import "internal/llm"
 import "internal/renderer"
 import "internal/window"
 
@@ -43,9 +44,10 @@ Hot_Reload_State :: struct {
     renderer: rawptr,
     window:   rawptr,
     audio:    rawptr,
+    llm:      rawptr,
     // Sizes of the engine structs: if any changed, the new code can't take
     // over and the host has to restart the game.
-    layout:   [4]int,
+    layout:   [5]int,
 }
 
 // Called on the running (old) code: the engine state to hand over.
@@ -55,14 +57,15 @@ hot_reload_get_state :: proc() -> ^Hot_Reload_State {
         renderer = renderer.get_state_ptr(),
         window   = window.get_state_ptr(),
         audio    = audio.get_state_ptr(),
+        llm      = llm.get_state_ptr(),
         layout   = hot_reload_layout(),
     }
     return &core.hot_reload
 }
 
 // Engine struct sizes of this build. Compare with Hot_Reload_State.layout.
-hot_reload_layout :: proc() -> [4]int {
-    return {size_of(Core_State), renderer.get_state_size(), window.get_state_size(), audio.get_state_size()}
+hot_reload_layout :: proc() -> [5]int {
+    return {size_of(Core_State), renderer.get_state_size(), window.get_state_size(), audio.get_state_size(), llm.get_state_size()}
 }
 
 // Called on the newly loaded code: adopt the running engine state.
@@ -76,6 +79,7 @@ hot_reload_set_state :: proc(s: ^Hot_Reload_State) -> bool {
     renderer.set_state_ptr(s.renderer)
     window.set_state_ptr(s.window)
     audio.set_state_ptr(s.audio)
+    llm.set_state_ptr(s.llm)
     // GLFW callbacks point at the old code: register this build's versions.
     window.install_callbacks()
     return true

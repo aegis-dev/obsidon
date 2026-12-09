@@ -1,0 +1,54 @@
+// Copyright 2025 Egidijus Vaišvila
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package obsidon
+
+// Embedded language models (GGUF files, llama.cpp's format).
+//
+// The model runs on the renderer's GPU device as compute work queued with the
+// frames, so it never stalls the game:
+//
+//     model, ok := obsidon.llm_load("models/Qwen3-0.6B-Q8_0.gguf")
+//     info := obsidon.llm_info(model)
+//     ...
+//     obsidon.llm_destroy(model)
+//
+// Load after the game started (in Scene.on_create or later). Supported weight
+// formats so far: F32, F16, BF16, Q8_0.
+
+import "internal/llm"
+
+Llm_Model    :: llm.Model
+Llm_Info     :: llm.Info
+
+// max_sequences: requests decoded together; context_size: tokens per request
+// (prompt + reply); frame_budget_ms: GPU time per frame spent on inference.
+Llm_Settings :: llm.Settings
+
+LLM_DEFAULT_SETTINGS :: llm.DEFAULT_SETTINGS
+
+// Loads a GGUF model and uploads its weights to the GPU. Returns false (and
+// logs why) for missing files, unknown formats or tensors too big to bind.
+llm_load :: proc(path: string, settings := LLM_DEFAULT_SETTINGS) -> (^Llm_Model, bool) {
+    return llm.load(path, settings)
+}
+
+llm_destroy :: proc(model: ^Llm_Model) {
+    llm.destroy(model)
+}
+
+llm_info :: proc(model: ^Llm_Model) -> Llm_Info {
+    return llm.info(model)
+}

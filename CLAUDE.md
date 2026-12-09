@@ -12,6 +12,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
     (2D, 3D volumes `texture_create_3d`, tileable fbm noise volume `texture_noise_3d`),
     `shader.odin` (built-in shaders, `shader_rebuild`), `material.odin` (+ post effects)
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
+  - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`)
   - `lighting.odin`, `camera.odin`, `transform.odin`, `math.odin`
   - 2D overlay: `sprite.odin`, `text.odin`, `font.odin`, `shapes.odin` (rects, lines, circles),
     `animation.odin`, `particle.odin`
@@ -23,8 +24,13 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   (mesh/texture/shader/material/pipelines), `targets.odin` (render targets, bind groups), `frame.odin`
   (submission, shadow views, all passes), `wgsl/` (SSAO, blur, bloom, lens streaks, tonemap, blit, overlay, debug view)
 - `obsidon/internal/window/` (GLFW, input), `obsidon/internal/audio/`
+- `obsidon/internal/llm/` — LLM inference on the renderer's device (`renderer.get_device`): `gguf.odin` (GGUF
+  reader), `quant.odin` (CPU dequantization, GPU weight layouts), `model.odin` (hyperparameters, weights in
+  one storage buffer per tensor), `llm.odin` (state, `read_buffer_blocking` for tests). Plan: the game's
+  `docs/plans/Embedded LLM.md`
 - `obsidon/extensions/` — optional 2D gameplay helpers (transform, transform animations, collision)
 - `example/` — sample game
+- `examples/llm/` — LLM test bench (`--model=PATH --check`: load, print, verify the uploaded weights)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 
 ## Build / verify
@@ -33,6 +39,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
 odin check obsidon -no-entry-point     # type-check the engine
 odin build examples/basic -out:bin/example.exe -debug
 odin build examples/ps1_flight -out:bin/ps1_flight.exe   # --view=1..6 --screenshot=out.png (see its game.odin)
+odin build examples/llm -out:bin/llm_bench.exe -o:speed   # --model=PATH.gguf --check
 OBSIDON_SCREENSHOT=shot.png OBSIDON_SCREENSHOT_FRAME=40 ./bin/example.exe   # render, save PNG, quit
 # add OBSIDON_SCREENSHOT_WINDOW=1 to capture the final window image (scaling + borders)
 ```
@@ -80,6 +87,9 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   The LDR targets hold gamma-encoded values; the overlay blends in gamma space.
 - **Immediate mode**: draws, point/spot lights and overlay sprites are resubmitted every frame and the renderer
   keeps raw pointers to meshes/materials/textures until `end_frame` — never pass pointers to temporaries.
+- The device is created with the adapter's limits (`renderer.get_limits`): model tensors are bound whole
+  as storage buffers (hundreds of MB). Inference must never wait on the GPU during a frame
+  (`read_buffer_blocking` is for tests / tools only).
 - Pipelines are created lazily per (shader, pass kind), so graphics settings can change at runtime
   (`apply_config` recreates targets and bind groups, only when a setting they depend on changed).
 - Bind groups: surface shaders use group 0 = frame layout (frame, draws, lights, sun shadow array,

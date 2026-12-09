@@ -162,6 +162,7 @@ Renderer_State :: struct {
     adapter:        wgpu.Adapter,
     device:         wgpu.Device,
     queue:          wgpu.Queue,
+    limits:         wgpu.Limits, // what the device was created with (adapter limits)
     surface_config: wgpu.SurfaceConfiguration,
     surface_srgb:   bool,
     window:         glfw.WindowHandle,
@@ -289,6 +290,12 @@ state_storage: Renderer_State
 @(private)
 state: ^Renderer_State = &state_storage
 
+// The device for other internal packages (compute work in internal/llm).
+get_instance :: proc() -> wgpu.Instance { return state.instance }
+get_device   :: proc() -> wgpu.Device { return state.device }
+get_queue    :: proc() -> wgpu.Queue { return state.queue }
+get_limits   :: proc() -> wgpu.Limits { return state.limits }
+
 get_state_ptr :: proc() -> rawptr { return state }
 set_state_ptr :: proc(p: rawptr) { state = (^Renderer_State)(p) }
 get_state_size :: proc() -> int { return size_of(Renderer_State) }
@@ -347,10 +354,19 @@ init :: proc(window: glfw.WindowHandle, window_width: u32, window_height: u32, c
                 log.errorf("WebGPU device lost [%v]: %s", reason, message)
             }
         }
+        // Compute work (internal/llm) binds whole model tensors: ask for the
+        // adapter's buffer size limits instead of the 128 / 256 MB defaults.
+        limits, limits_status := wgpu.AdapterGetLimits(state.adapter)
+        wanted: wgpu.Limits
+        if limits_status == .Success {
+            wanted = limits
+            state.limits = limits
+        }
         wgpu.AdapterRequestDevice(
             state.adapter,
             &wgpu.DeviceDescriptor{
                 label = "obsidon",
+                requiredLimits = &wanted if limits_status == .Success else nil,
                 uncapturedErrorCallbackInfo = {callback = on_error},
                 deviceLostCallbackInfo = {mode = .AllowProcessEvents, callback = on_lost},
             },
