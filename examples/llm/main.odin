@@ -3,11 +3,14 @@ package llm_bench
 // Test bench for the embedded LLM (obsidon/llm.odin).
 //
 //     odin build examples/llm -out:bin/llm_bench.exe -o:speed
-//     bin/llm_bench.exe --model=../models/Qwen3-0.6B-Q8_0.gguf [--check]
+//     bin/llm_bench.exe --model=../models/Qwen3-0.6B-Q8_0.gguf [--check] [--tokenize-test=FILE.json]
 //
 // Loads the model, prints what it is and quits. --check reads every weight
 // tensor back from the GPU and compares it with the file (upload / repacking).
+// --tokenize-test compares the tokenizer with llama.cpp's tokens recorded by
+// make_tokenizer_cases.py (tokenizer_qwen3.json) and checks the round trip.
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:math"
@@ -22,6 +25,7 @@ Bench_Scene :: struct {
     using scene: obsidon.Scene,
     model_path:  string,
     check:       bool,
+    tokenize_test: string,
     model:       ^obsidon.Llm_Model,
     failed:      bool,
 }
@@ -36,6 +40,8 @@ main :: proc() {
             scene.model_path = arg[len("--model="):]
         } else if arg == "--check" {
             scene.check = true
+        } else if strings.has_prefix(arg, "--tokenize-test=") {
+            scene.tokenize_test = arg[len("--tokenize-test="):]
         }
     }
     scene.on_create = bench_create
@@ -69,9 +75,58 @@ bench_create :: proc(s: ^obsidon.Scene) {
     hp := model.hp
     fmt.printfln("  heads %d / kv %d, head dim %d / %d, ff %d, rope base %.0f dims %d, rms eps %g",
         hp.n_head[0], hp.n_head_kv[0], hp.head_dim_k, hp.head_dim_v, hp.n_ff, hp.rope_base, hp.rope_dims, hp.rms_eps)
-    if scene.check {
-        scene.failed = !check_upload(model)
+    if scene.check && !check_upload(model) {
+        scene.failed = true
     }
+    if scene.tokenize_test != "" && !tokenize_test(model, scene.tokenize_test) {
+        scene.failed = true
+    }
+}
+
+Tokenizer_Case :: struct {
+    text: string,
+    ids:  []obsidon.Llm_Token,
+}
+
+// Our tokens == llama.cpp's for every case, and detokenizing gives the text back.
+tokenize_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
+    data, err := os.read_entire_file(path, context.allocator)
+    if err != nil {
+        fmt.printfln("tokenize test: can't read %s", path)
+        return false
+    }
+    defer delete(data)
+    cases: []Tokenizer_Case
+    if json.unmarshal(data, &cases) != nil {
+        fmt.printfln("tokenize test: %s is not valid", path)
+        return false
+    }
+    start := time.now()
+    passed, total_tokens := 0, 0
+    for c in cases {
+        ids := obsidon.llm_tokenize(model, c.text, context.temp_allocator)
+        text := obsidon.llm_detokenize(model, ids, special = true, allocator = context.temp_allocator)
+        same := len(ids) == len(c.ids)
+        for i in 0..<min(len(ids), len(c.ids)) {
+            same = same && ids[i] == c.ids[i]
+        }
+        total_tokens += len(ids)
+        if same && text == c.text {
+            passed += 1
+            continue
+        }
+        fmt.printfln("tokenize test: FAIL %q", c.text)
+        fmt.printfln("  llama.cpp %v", c.ids)
+        fmt.printfln("  ours      %v", ids)
+        if text != c.text {
+            fmt.printfln("  round trip %q", text)
+        }
+    }
+    fmt.printfln("tokenize test: %d / %d cases match llama.cpp (%d tokens, %.1f ms)",
+        passed, len(cases), total_tokens, time.duration_milliseconds(time.since(start)))
+    prompt := obsidon.llm_chat_prompt(model, "You are a pilot.", "Hi!", context.temp_allocator)
+    fmt.printfln("chat prompt: %q -> %d tokens", prompt, len(obsidon.llm_tokenize(model, prompt, context.temp_allocator)))
+    return passed == len(cases)
 }
 
 // Every tensor: GPU layout read back and dequantized == the file dequantized.

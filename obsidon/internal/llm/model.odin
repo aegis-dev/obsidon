@@ -76,6 +76,7 @@ Model :: struct {
     arch_name: string,
     name:      string,
     hp:        Hparams,
+    tokenizer: Tokenizer,
     settings:  Settings,
     tensors:   map[string]Tensor, // names point into the GGUF header
     gpu_bytes: int,
@@ -182,6 +183,11 @@ load :: proc(path: string, settings := DEFAULT_SETTINGS) -> (model: ^Model, ok: 
         return nil, false
     }
 
+    if !tokenizer_init(&m.tokenizer, &m.gguf) {
+        destroy(m)
+        return nil, false
+    }
+
     // Every tensor must have a format the kernels read.
     unsupported: [dynamic]string
     defer delete(unsupported)
@@ -265,6 +271,7 @@ destroy :: proc(m: ^Model) {
         }
     }
     delete(m.tensors)
+    tokenizer_destroy(&m.tokenizer)
     gguf_destroy(&m.gguf)
     free(m)
 }

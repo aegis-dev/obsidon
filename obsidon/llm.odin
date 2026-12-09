@@ -52,3 +52,24 @@ llm_destroy :: proc(model: ^Llm_Model) {
 llm_info :: proc(model: ^Llm_Model) -> Llm_Info {
     return llm.info(model)
 }
+
+Llm_Token :: llm.Token
+
+// The model's tokens for `text`. Special tokens written in the text
+// (e.g. <|im_start|>) become their ids.
+llm_tokenize :: proc(model: ^Llm_Model, text: string, allocator := context.allocator) -> []Llm_Token {
+    out := make([dynamic]Llm_Token, allocator)
+    llm.tokenize(&model.tokenizer, text, &out, add_bos = model.tokenizer.add_bos)
+    return out[:]
+}
+
+// Text of tokens. `special`: include control tokens (<|im_end|> ...).
+llm_detokenize :: proc(model: ^Llm_Model, tokens: []Llm_Token, special := false, allocator := context.allocator) -> string {
+    return llm.detokenize(&model.tokenizer, tokens, special, allocator)
+}
+
+// A prompt in the model's chat format: one system and one user message, ready
+// for the assistant's reply. Thinking models are asked to answer directly.
+llm_chat_prompt :: proc(model: ^Llm_Model, system, user: string, allocator := context.allocator) -> string {
+    return llm.chat_prompt(&model.tokenizer, system, user, allocator)
+}
