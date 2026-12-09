@@ -41,12 +41,15 @@ ROPE_WGSL        :: string(#load("wgsl/rope.wgsl"))
 KV_STORE_WGSL    :: string(#load("wgsl/kv_store.wgsl"))
 ATTENTION_WGSL   :: string(#load("wgsl/attention.wgsl"))
 ELEMENTWISE_WGSL :: string(#load("wgsl/elementwise.wgsl"))
+SAMPLE_WGSL      :: string(#load("wgsl/sample.wgsl"))
 
 WORKGROUP :: 256
 MATMUL_OUTS :: 4 // matmul.wgsl OUTS
 MATMUL_ROWS :: 8 // matmul.wgsl ROWS
 PARAMS_STRIDE :: 256 // uniform offset alignment
+MATMUL_CHUNK_BYTES :: 8 << 20 // bigger weight matrices are split into dispatches of about this size
 MAX_CONTEXT :: 4096 // attention keeps a row's scores in workgroup memory
+MAX_DISPATCHES :: 4096
 
 // Uniform block of every kernel (prelude.wgsl `Params`).
 Kernel_Params :: struct {
@@ -83,6 +86,11 @@ Dispatch :: struct {
     grid:       Grid,
     rows_sel:   int,
     per_row:    int,
+    // Estimated memory traffic (bytes), the frame budget's cost model:
+    // cost_fixed + rows * cost_row (x the rows' average position for attention).
+    cost_fixed: f64,
+    cost_row:   f64,
+    per_position: bool,
 }
 
 // One row of a pass.
@@ -104,6 +112,8 @@ Gpu_Context :: struct {
     info:      wgpu.Buffer, // u32: rows, output rows
     rows:      wgpu.Buffer, // vec4<u32> per row: token, position, slot, 0
     out_index: wgpu.Buffer, // u32 per output row: its row in the pass
+    samp:      wgpu.Buffer, // vec4<u32> per output row: temperature, min_p, seed, step (sample.wgsl)
+    tokens:    wgpu.Buffer, // u32 per output row: the sampled token
     cycles:    wgpu.Buffer, // RoPE: inv_freq / 2pi
     params:    wgpu.Buffer,
     k_cache:   [MAX_LAYERS]wgpu.Buffer,
@@ -161,6 +171,7 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     case "kv_store":    source = KV_STORE_WGSL
     case "attention":   source = ATTENTION_WGSL
     case "elementwise": source = ELEMENTWISE_WGSL
+    case "sample":      source = SAMPLE_WGSL
     case: panic("llm: unknown kernel")
     }
     b := strings.builder_make(context.temp_allocator)
@@ -189,10 +200,11 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
 // the kernel variant doesn't declare).
 @(private)
 add_dispatch :: proc(c: ^Gpu_Context, label: string, pipeline: wgpu.ComputePipeline, params: Kernel_Params,
-                     grid: Grid, rows_sel: int, per_row: int, buffers: []wgpu.Buffer) {
+                     grid: Grid, rows_sel: int, per_row: int, buffers: []wgpu.Buffer, cost_fixed := 0.0, cost_row := 0.0) {
     p := params
     p.rows_sel = u32(rows_sel)
     offset := len(c.params_cpu)
+    assert(offset + PARAMS_STRIDE <= MAX_DISPATCHES * PARAMS_STRIDE, "llm: too many dispatches")
     resize(&c.params_cpu, offset + PARAMS_STRIDE)
     (^Kernel_Params)(&c.params_cpu[offset])^ = p
 
@@ -213,7 +225,7 @@ add_dispatch :: proc(c: ^Gpu_Context, label: string, pipeline: wgpu.ComputePipel
     wgpu.BindGroupLayoutRelease(layout)
     append(&c.graph, Dispatch{
         label = strings.clone(label), pipeline = pipeline, bind_group = bind_group,
-        grid = grid, rows_sel = rows_sel, per_row = per_row,
+        grid = grid, rows_sel = rows_sel, per_row = per_row, cost_fixed = cost_fixed, cost_row = cost_row,
     })
 }
 
@@ -231,8 +243,14 @@ add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y
     k, n := w.dims[0], w.dims[1]
     assert(k % 4 == 0)
     pipeline := get_pipeline(c, "matmul", "", w.type, true)
-    add_dispatch(c, label, pipeline, {n = u32(n), k = u32(k), aux = u32(w.aux)}, .Matmul, rows_sel, n,
-        {c.info, w.buffer, x, y})
+    chunks := max(1, (w.bytes + MATMUL_CHUNK_BYTES - 1) / MATMUL_CHUNK_BYTES)
+    per_chunk := ((n + chunks - 1) / chunks + MATMUL_OUTS - 1) / MATMUL_OUTS * MATMUL_OUTS
+    for first := 0; first < n; first += per_chunk {
+        last := min(first + per_chunk, n)
+        share := f64(last - first) / f64(n)
+        add_dispatch(c, label, pipeline, {n = u32(n), k = u32(k), aux = u32(w.aux), extra = u32(first), kv_heads = u32(last)},
+            .Matmul, rows_sel, last - first, {c.info, w.buffer, x, y}, f64(w.bytes) * share, f64(k + n) * 4 * share)
+    }
 }
 
 @(private)
@@ -241,16 +259,16 @@ add_rms_norm :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer,
     params := Kernel_Params{n = u32(n), heads = u32(heads), eps = c.m.hp.rms_eps}
     if x == nil {
         add_dispatch(c, label, get_pipeline(c, "rms_norm", "IN_PLACE"), params, .Workgroups, rows_sel, heads,
-            {nil, w.buffer, nil, y})
+            {nil, w.buffer, nil, y}, 0, f64(n * heads) * 8)
     } else {
         add_dispatch(c, label, get_pipeline(c, "rms_norm", "COPY"), params, .Workgroups, rows_sel, heads,
-            {nil, w.buffer, x, y})
+            {nil, w.buffer, x, y}, 0, f64(n * heads) * 8)
     }
 }
 
 @(private)
 add_elementwise :: proc(c: ^Gpu_Context, label: string, section: string, n: int, buffers: []wgpu.Buffer, rows_sel := ROWS_ALL) {
-    add_dispatch(c, label, get_pipeline(c, "elementwise", section), {n = u32(n)}, .Threads, rows_sel, n, buffers)
+    add_dispatch(c, label, get_pipeline(c, "elementwise", section), {n = u32(n)}, .Threads, rows_sel, n, buffers, 0, f64(n) * 12)
 }
 
 // Builds the Qwen3 pass: buffers, KV caches, the dispatch list.
@@ -287,6 +305,13 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
     c.info = make_storage(c, "llm info", 16)
     c.rows = make_storage(c, "llm rows", R * 16)
     c.out_index = make_storage(c, "llm out index", R * 4)
+    c.samp = make_storage(c, "llm sampling", R * 16)
+    c.tokens = make_storage(c, "llm tokens", R * 4)
+    // Params: one 256-byte slot per dispatch (bind groups point into it, so
+    // it exists first; sized generously, checked in add_dispatch).
+    c.params = wgpu.DeviceCreateBuffer(renderer.get_device(), &wgpu.BufferDescriptor{
+        label = "llm params", size = MAX_DISPATCHES * PARAMS_STRIDE, usage = {.Uniform, .CopyDst},
+    })
     for l in 0..<hp.n_layer {
         c.k_cache[l] = make_storage(c, "llm k cache", slots * n_ctx * hp.n_head_kv[l] * hd * 2)
         c.v_cache[l] = make_storage(c, "llm v cache", slots * n_ctx * hp.n_head_kv[l] * hdv * 2)
@@ -301,15 +326,10 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
     c.cycles = make_storage(c, "llm rope", len(cycles) * 4)
     wgpu.QueueWriteBuffer(renderer.get_queue(), c.cycles, 0, raw_data(cycles), uint(len(cycles) * 4))
 
-    // Params: one 256-byte slot per dispatch; count them first (fixed per layer).
-    dispatches := 1 + hp.n_layer * 18 + 3
-    c.params = wgpu.DeviceCreateBuffer(renderer.get_device(), &wgpu.BufferDescriptor{
-        label = "llm params", size = u64(dispatches * PARAMS_STRIDE), usage = {.Uniform, .CopyDst},
-    })
 
     embd := find_tensor(m, "token_embd.weight")
     add_dispatch(c, "embed", get_pipeline(c, "embed", "", embd.type, true), {n = u32(d), aux = u32(embd.aux)},
-        .Threads, ROWS_ALL, d / 4, {c.info, c.rows, embd.buffer, c.x})
+        .Threads, ROWS_ALL, d / 4, {c.info, c.rows, embd.buffer, c.x}, 0, f64(d) * 5)
 
     for l in 0..<hp.n_layer {
         n_head, n_kv = hp.n_head[l], hp.n_head_kv[l]
@@ -321,15 +341,18 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
         add_rms_norm(c, "k norm", layer_tensor(m, l, "attn_k_norm.weight"), nil, c.k, hd, n_kv)
         rope := get_pipeline(c, "rope", "")
         add_dispatch(c, "rope q", rope, {k = u32(hd), heads = u32(n_head), extra = u32(hp.rope_dims)},
-            .Threads, ROWS_ALL, n_head * hp.rope_dims / 2, {c.info, c.rows, c.cycles, c.q})
+            .Threads, ROWS_ALL, n_head * hp.rope_dims / 2, {c.info, c.rows, c.cycles, c.q}, 0, f64(n_head * hp.rope_dims) * 8)
         add_dispatch(c, "rope k", rope, {k = u32(hd), heads = u32(n_kv), extra = u32(hp.rope_dims)},
-            .Threads, ROWS_ALL, n_kv * hp.rope_dims / 2, {c.info, c.rows, c.cycles, c.k})
+            .Threads, ROWS_ALL, n_kv * hp.rope_dims / 2, {c.info, c.rows, c.cycles, c.k}, 0, f64(n_kv * hp.rope_dims) * 8)
         add_dispatch(c, "kv store", get_pipeline(c, "kv_store", ""),
             {n = u32(n_kv * hd), k = u32(n_kv * hdv), ctx = u32(n_ctx)},
-            .Threads, ROWS_ALL, max(n_kv * hd, n_kv * hdv) / 2, {c.info, c.rows, c.k, c.v, c.k_cache[l], c.v_cache[l]})
+            .Threads, ROWS_ALL, max(n_kv * hd, n_kv * hdv) / 2, {c.info, c.rows, c.k, c.v, c.k_cache[l], c.v_cache[l]},
+            0, f64(n_kv * (hd + hdv)) * 6)
         add_dispatch(c, "attention", get_pipeline(c, "attention", ""),
             {n = u32(hdv), k = u32(hd), heads = u32(n_head), kv_heads = u32(n_kv), ctx = u32(n_ctx), scale = 1 / math.sqrt(f32(hd))},
-            .Heads_Rows, ROWS_ALL, n_head, {nil, c.rows, c.q, c.k_cache[l], c.v_cache[l], c.attn})
+            .Heads_Rows, ROWS_ALL, n_head, {nil, c.rows, c.q, c.k_cache[l], c.v_cache[l], c.attn},
+            0, f64(n_head * (hd + hdv)) * 2) // keys + values per position
+        c.graph[len(c.graph) - 1].per_position = true
         add_matmul(c, "attn out", layer_tensor(m, l, "attn_output.weight"), c.attn, c.h)
         add_elementwise(c, "residual", "ADD", d, {c.info, c.h, c.x})
         add_rms_norm(c, "ffn norm", layer_tensor(m, l, "ffn_norm.weight"), c.x, c.h, d)
@@ -347,7 +370,8 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
         output = embd // tied embeddings
     }
     add_matmul(c, "logits", output, c.h_out, c.logits, ROWS_OUT)
-    assert(len(c.params_cpu) <= dispatches * PARAMS_STRIDE)
+    add_dispatch(c, "sample", get_pipeline(c, "sample", ""), {n = u32(hp.n_vocab)}, .Workgroups, ROWS_OUT, 1,
+        {nil, c.logits, c.samp, c.tokens}, 0, f64(hp.n_vocab) * 8)
     wgpu.QueueWriteBuffer(renderer.get_queue(), c.params, 0, raw_data(c.params_cpu), uint(len(c.params_cpu)))
     return c, true
 }
@@ -370,7 +394,7 @@ gpu_context_destroy :: proc(c: ^Gpu_Context) {
         }
     }
     for b in ([]wgpu.Buffer{c.x, c.h, c.q, c.k, c.v, c.attn, c.gate, c.up, c.x_out, c.h_out, c.logits,
-                            c.info, c.rows, c.out_index, c.cycles, c.params}) {
+                            c.info, c.rows, c.out_index, c.samp, c.tokens, c.cycles, c.params}) {
         release(b)
     }
     for l in 0..<MAX_LAYERS {
@@ -381,10 +405,21 @@ gpu_context_destroy :: proc(c: ^Gpu_Context) {
     free(c)
 }
 
+// Sampling settings of an output row (sample.wgsl).
+Sample_Row :: struct {
+    temperature: f32, // 0: argmax
+    min_p:       f32,
+    seed:        u32,
+    step:        u32,
+}
+#assert(size_of(Sample_Row) == 16)
+
 // Uploads a pass's row table. `outputs` lists the rows (indices into `rows`)
-// that get logits, in the order of the logits rows. The upload is a queue
-// write: it lands before the next submit, so only one pass per submit.
-gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int) {
+// that get logits, in the order of the logits rows; `sampling` (optional) has
+// one entry per output (none: argmax). The upload is a queue write that lands
+// before the next submit: a pass may span several submits, but its tables
+// must not be uploaded again until it finished.
+gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int, sampling: []Sample_Row = nil) {
     assert(len(rows) > 0 && len(rows) <= c.max_rows && len(outputs) <= len(rows))
     queue := renderer.get_queue()
     info := [4]u32{u32(len(rows)), u32(len(outputs)), 0, 0}
@@ -401,7 +436,26 @@ gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int) {
             index[i] = u32(o)
         }
         wgpu.QueueWriteBuffer(queue, c.out_index, 0, raw_data(index), uint(len(index) * 4))
+        samp := make([]Sample_Row, len(outputs), context.temp_allocator)
+        copy(samp, sampling)
+        wgpu.QueueWriteBuffer(queue, c.samp, 0, raw_data(samp), uint(len(samp) * size_of(Sample_Row)))
     }
+}
+
+// Estimated memory traffic of dispatch `i` for a pass of `rows` / `outputs`
+// rows whose average position (+1) is `positions`.
+gpu_dispatch_cost :: proc(c: ^Gpu_Context, i: int, rows: int, outputs: int, positions: f64) -> f64 {
+    d := &c.graph[i]
+    n := rows if d.rows_sel == ROWS_ALL else outputs
+    if n == 0 {
+        return 0
+    }
+    fixed := d.cost_fixed
+    if d.grid == .Matmul {
+        fixed *= f64((n + MATMUL_ROWS - 1) / MATMUL_ROWS) // weights are read once per tile of rows
+    }
+    per_row := d.cost_row * (positions if d.per_position else 1)
+    return fixed + f64(n) * per_row
 }
 
 // Records dispatches [first, last) of the pass into a compute pass.

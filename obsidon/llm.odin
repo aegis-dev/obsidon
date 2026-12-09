@@ -73,3 +73,54 @@ llm_detokenize :: proc(model: ^Llm_Model, tokens: []Llm_Token, special := false,
 llm_chat_prompt :: proc(model: ^Llm_Model, system, user: string, allocator := context.allocator) -> string {
     return llm.chat_prompt(&model.tokenizer, system, user, allocator)
 }
+
+// ---------------------------------------------------------------------------
+// Requests: queued, run over the next frames, never blocking.
+//
+//     request := obsidon.llm_generate(model, obsidon.llm_chat_prompt(model, system, question))
+//     ... later frames:
+//     if obsidon.llm_status(request) == .Done {
+//         reply := obsidon.llm_text(request)
+//         obsidon.llm_release(request)
+//     }
+// ---------------------------------------------------------------------------
+
+Llm_Request :: llm.Handle
+Llm_Status  :: llm.Status
+Llm_Stats   :: llm.Stats
+
+// max_tokens: reply length limit; temperature: 0 = always the most likely
+// token (repeatable), ~0.7 for varied replies; min_p: drops unlikely tokens;
+// seed: the same seed and prompt give the same reply.
+Llm_Params :: llm.Params
+
+LLM_DEFAULT_PARAMS :: llm.DEFAULT_PARAMS
+
+// Queues a request and returns at once. Its status turns .Done (or .Failed)
+// some frames later; llm_text streams the reply meanwhile.
+llm_generate :: proc(model: ^Llm_Model, prompt: string, params := LLM_DEFAULT_PARAMS) -> Llm_Request {
+    return llm.generate(model, prompt, params)
+}
+
+llm_status :: proc(request: Llm_Request) -> Llm_Status {
+    return llm.status(request)
+}
+
+// The reply so far (complete UTF-8 only). Valid until the next frame.
+llm_text :: proc(request: Llm_Request) -> string {
+    return llm.text(request)
+}
+
+llm_cancel :: proc(request: Llm_Request) {
+    llm.cancel(request)
+}
+
+// Frees the request's memory; cancels it if it still runs. Every request
+// must be released (the handle is invalid afterwards).
+llm_release :: proc(request: Llm_Request) {
+    llm.release(request)
+}
+
+llm_stats :: proc(model: ^Llm_Model) -> Llm_Stats {
+    return model.sched.stats if model.sched != nil else {}
+}

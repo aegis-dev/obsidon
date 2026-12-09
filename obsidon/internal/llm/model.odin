@@ -43,7 +43,7 @@ Settings :: struct {
     frame_budget_ms: f32, // GPU time per frame for inference
 }
 
-DEFAULT_SETTINGS :: Settings{max_sequences = 8, context_size = 1024, frame_budget_ms = 2}
+DEFAULT_SETTINGS :: Settings{max_sequences = 4, context_size = 1024, frame_budget_ms = 2}
 
 Hparams :: struct {
     n_layer:     int,
@@ -77,6 +77,7 @@ Model :: struct {
     name:      string,
     hp:        Hparams,
     tokenizer: Tokenizer,
+    sched:     ^Scheduler, // nil when the architecture has no GPU pass yet
     settings:  Settings,
     tensors:   map[string]Tensor, // names point into the GGUF header
     gpu_bytes: int,
@@ -247,10 +248,22 @@ load :: proc(path: string, settings := DEFAULT_SETTINGS) -> (model: ^Model, ok: 
         m.params += elements
     }
 
+    if m.arch == .Qwen3 {
+        sched, sched_ok := scheduler_create(m)
+        if !sched_ok {
+            destroy(m)
+            return nil, false
+        }
+        m.sched = sched
+    } else {
+        log.warnf("llm: %s (%s) loaded, but this architecture can't run yet", m.name, m.arch_name)
+    }
+
     m.load_time = time.duration_seconds(time.since(start))
     append(&state.models, m)
-    log.infof("llm: loaded %s (%s, %d tensors, %d MB on the GPU) in %.2f s",
-        m.name, m.arch_name, len(m.tensors), m.gpu_bytes >> 20, m.load_time)
+    log.infof("llm: loaded %s (%s, %d tensors, %d MB weights + %d MB cache / work buffers) in %.2f s",
+        m.name, m.arch_name, len(m.tensors), m.gpu_bytes >> 20,
+        m.sched.stats.work_bytes >> 20 if m.sched != nil else 0, m.load_time)
     return m, true
 }
 
@@ -263,6 +276,9 @@ destroy :: proc(m: ^Model) {
             ordered_remove(&state.models, i)
             break
         }
+    }
+    if m.sched != nil {
+        scheduler_destroy(m.sched)
     }
     for _, t in m.tensors {
         if t.buffer != nil {
@@ -280,7 +296,7 @@ info :: proc(m: ^Model) -> Info {
     return Info{
         name         = m.name,
         architecture = m.arch_name,
-        supported    = false, // no forward pass yet (Embedded LLM step 3 / 4)
+        supported    = m.sched != nil,
         layers       = m.hp.n_layer,
         embedding    = m.hp.n_embd,
         vocab        = m.hp.n_vocab,

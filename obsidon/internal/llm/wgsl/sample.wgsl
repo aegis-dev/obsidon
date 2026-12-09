@@ -1,0 +1,83 @@
+// Picks the next token of every output row on the GPU, so only token ids are
+// read back. One workgroup per output row over its P.n logits.
+// Temperature 0: argmax. Otherwise Gumbel-max sampling (argmax of logit / T +
+// Gumbel noise = a sample of softmax(logit / T)) over the tokens that pass the
+// min-p cut (probability >= min_p * the best token's).
+// Samp[row] = temperature (f32 bits), min_p (f32 bits), seed, step.
+
+@group(0) @binding(2) var<storage, read> L: array<f32>;
+@group(0) @binding(3) var<storage, read> Samp: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> Tokens: array<u32>;
+
+var<workgroup> red_v: array<f32, 256>;
+var<workgroup> red_i: array<u32, 256>;
+
+fn hash(x: u32) -> u32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return (h >> 22u) ^ h;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let r = wg.x;
+    let base = r * P.n;
+    let s = Samp[r];
+    let temperature = bitcast<f32>(s.x);
+    let min_p = bitcast<f32>(s.y);
+    let salt = hash(s.z ^ hash(s.w));
+
+    var m = -3.0e38;
+    for (var i = li; i < P.n; i += 256u) {
+        m = max(m, L[base + i]);
+    }
+    red_v[li] = m;
+    workgroupBarrier();
+    for (var st = 128u; st > 0u; st >>= 1u) {
+        if (li < st) {
+            red_v[li] = max(red_v[li], red_v[li + st]);
+        }
+        workgroupBarrier();
+    }
+    let best_logit = red_v[0];
+    workgroupBarrier();
+
+    var cut = -3.0e38;
+    if (temperature > 0.0 && min_p > 0.0) {
+        cut = best_logit + temperature * log(min_p);
+    }
+    var best_v = -3.0e38;
+    var best_i = 0xffffffffu;
+    for (var i = li; i < P.n; i += 256u) {
+        let l = L[base + i];
+        var v = l;
+        if (temperature > 0.0) {
+            if (l < cut) {
+                continue;
+            }
+            let u = (f32(hash(i ^ salt) >> 8u) + 0.5) / 16777216.0;
+            v = l / temperature - log(-log(u));
+        }
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    red_v[li] = best_v;
+    red_i[li] = best_i;
+    workgroupBarrier();
+    for (var st = 128u; st > 0u; st >>= 1u) {
+        if (li < st) {
+            let ov = red_v[li + st];
+            let oi = red_i[li + st];
+            if (ov > red_v[li] || (ov == red_v[li] && oi < red_i[li])) {
+                red_v[li] = ov;
+                red_i[li] = oi;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u) {
+        Tokens[r] = red_i[0];
+    }
+}

@@ -14,12 +14,18 @@ package llm_bench
 // compares the log-probabilities of llama.cpp's top 5 tokens at every step.
 // --gpu-test=FILE.json does the same with the GPU forward pass, and checks
 // batching (one batch == token by token, two sequences in one pass).
+// --schedule-test=FILE.json runs requests through the frame scheduler while
+// frames keep coming: llama.cpp's greedy texts must come out exactly, same
+// seeds the same text, a cancel must stick; frame times with and without
+// inference are compared. --budget=MS sets the GPU time per frame.
 
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:os"
+import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -33,6 +39,9 @@ Bench_Scene :: struct {
     tokenize_test: string,
     reference_test: string,
     gpu_test:       string,
+    schedule_test:  string,
+    budget_ms:      f32,
+    sched:          Schedule_Test,
     model:       ^obsidon.Llm_Model,
     failed:      bool,
 }
@@ -47,6 +56,11 @@ main :: proc() {
             scene.model_path = arg[len("--model="):]
         } else if arg == "--check" {
             scene.check = true
+        } else if strings.has_prefix(arg, "--schedule-test=") {
+            scene.schedule_test = arg[len("--schedule-test="):]
+        } else if strings.has_prefix(arg, "--budget=") {
+            v, _ := strconv.parse_f64(arg[len("--budget="):])
+            scene.budget_ms = f32(v)
         } else if strings.has_prefix(arg, "--gpu-test=") {
             scene.gpu_test = arg[len("--gpu-test="):]
         } else if strings.has_prefix(arg, "--reference-test=") {
@@ -72,7 +86,11 @@ main :: proc() {
 
 bench_create :: proc(s: ^obsidon.Scene) {
     scene := cast(^Bench_Scene)s
-    model, ok := obsidon.llm_load(scene.model_path)
+    settings := obsidon.LLM_DEFAULT_SETTINGS
+    if scene.budget_ms > 0 {
+        settings.frame_budget_ms = scene.budget_ms
+    }
+    model, ok := obsidon.llm_load(scene.model_path, settings)
     if !ok {
         scene.failed = true
         return
@@ -450,8 +468,142 @@ check_upload :: proc(model: ^obsidon.Llm_Model) -> bool {
 }
 
 bench_update :: proc(s: ^obsidon.Scene) -> ^obsidon.Scene {
+    scene := cast(^Bench_Scene)s
+    if scene.schedule_test != "" && !scene.failed && scene.model != nil {
+        if !schedule_test_update(scene) {
+            return nil // keeps running
+        }
+    }
     obsidon.quit_game()
     return nil
+}
+
+Schedule_Test :: struct {
+    frame:        int,
+    started:      bool,
+    cases:        []Reference_Case,
+    greedy:       [dynamic]obsidon.Llm_Request,
+    seeded:       [3]obsidon.Llm_Request, // seed 7, seed 7, seed 8
+    cancelled:    obsidon.Llm_Request,
+    baseline:     [dynamic]f64, // frame times (ms)
+    inference:    [dynamic]f64,
+    gpu_slices:   [dynamic]f64, // measured GPU ms of inference slices (sampled per frame)
+    start_time:   time.Time,
+}
+
+BASELINE_FRAMES :: 120
+SCHEDULE_TIMEOUT_FRAMES :: 60 * 120
+
+percentile :: proc(values: []f64, p: f64) -> f64 {
+    if len(values) == 0 do return 0
+    sorted := slice.clone(values, context.temp_allocator)
+    slice.sort(sorted)
+    return sorted[min(len(sorted) - 1, int(p * f64(len(sorted))))]
+}
+
+// One frame of the schedule test; true when finished.
+schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
+    t := &scene.sched
+    model := scene.model
+    t.frame += 1
+    dt := obsidon.get_delta_time() * 1000
+    if t.frame < 5 {
+        return false // startup frames
+    }
+    if !t.started && t.frame < 5 + BASELINE_FRAMES {
+        append(&t.baseline, dt)
+        return false
+    }
+    if !t.started {
+        data, err := os.read_entire_file(scene.schedule_test, context.allocator)
+        if err != nil || json.unmarshal(data, &t.cases) != nil {
+            fmt.printfln("schedule test: can't read %s", scene.schedule_test)
+            scene.failed = true
+            return true
+        }
+        for c in t.cases {
+            append(&t.greedy, obsidon.llm_generate(model, c.prompt, {max_tokens = len(c.steps), temperature = 0}))
+        }
+        chat := obsidon.llm_chat_prompt(model, "You are a space trader. Answer in one sentence.", "What do you sell?", context.temp_allocator)
+        t.seeded[0] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0.8, min_p = 0.05, seed = 7})
+        t.seeded[1] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0.8, min_p = 0.05, seed = 7})
+        t.seeded[2] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0.8, min_p = 0.05, seed = 8})
+        t.cancelled = obsidon.llm_generate(model, chat, {max_tokens = 200, temperature = 0.8, seed = 9})
+        t.start_time = time.now()
+        t.started = true
+        fmt.printfln("schedule test: %d requests queued (%d sequence slots)", len(t.greedy) + 4, model.settings.max_sequences)
+        return false
+    }
+    append(&t.inference, dt)
+    if g := f64(obsidon.llm_stats(model).gpu_ms_frame); g > 0 {
+        append(&t.gpu_slices, g)
+    }
+    if t.frame == 5 + BASELINE_FRAMES + 30 {
+        obsidon.llm_cancel(t.cancelled)
+    }
+
+    finished :: proc(r: obsidon.Llm_Request) -> bool {
+        st := obsidon.llm_status(r)
+        return st != .Queued && st != .Running
+    }
+    all_done := finished(t.cancelled)
+    for r in t.greedy do all_done = all_done && finished(r)
+    for r in t.seeded do all_done = all_done && finished(r)
+    if !all_done && t.frame < SCHEDULE_TIMEOUT_FRAMES {
+        if t.frame % 120 == 0 {
+            st := obsidon.llm_stats(model)
+            fmt.printfln("schedule test: frame %d, running %d, queued %d, %d tokens, %.1f tokens/s, GPU %.2f ms/frame",
+                t.frame, st.running, st.queued, st.generated_tokens, st.tokens_per_second, st.gpu_ms_frame)
+        }
+        return false
+    }
+
+    ok := all_done
+    if !all_done {
+        fmt.println("schedule test: timed out")
+    }
+    for r, i in t.greedy {
+        got := obsidon.llm_text(r)
+        want := t.cases[i].content
+        same := got == want && obsidon.llm_status(r) == .Done
+        fmt.printfln("schedule test: greedy %d %s: %q", i, "same as llama.cpp" if same else "DIFFERS", got)
+        if !same {
+            fmt.printfln("  llama.cpp: %q", want)
+            ok = false
+        }
+    }
+    a, b, c := obsidon.llm_text(t.seeded[0]), obsidon.llm_text(t.seeded[1]), obsidon.llm_text(t.seeded[2])
+    fmt.printfln("schedule test: seed 7: %q", a)
+    fmt.printfln("schedule test: seed 7: %q", b)
+    fmt.printfln("schedule test: seed 8: %q", c)
+    if a != b || a == "" {
+        fmt.println("schedule test: the same seed gave different replies")
+        ok = false
+    }
+    if a == c {
+        fmt.println("schedule test: note: seeds 7 and 8 gave the same reply")
+    }
+    if obsidon.llm_status(t.cancelled) != .Cancelled {
+        fmt.printfln("schedule test: cancelled request is %v", obsidon.llm_status(t.cancelled))
+        ok = false
+    }
+    seconds := time.duration_seconds(time.since(t.start_time))
+    st := obsidon.llm_stats(model)
+    fmt.printfln("schedule test: %d tokens generated, %d prompt tokens, %d passes in %.1f s (%d frames): %.1f tokens/s; budget %.1f ms, last measured slice %.2f ms",
+        st.generated_tokens, st.prompt_tokens, st.passes, seconds, len(t.inference), f64(st.generated_tokens) / seconds,
+        model.settings.frame_budget_ms, st.gpu_ms_frame)
+    fmt.printfln("schedule test: frame ms without inference p50 %.2f p99 %.2f max %.2f; with inference p50 %.2f p99 %.2f max %.2f",
+        percentile(t.baseline[:], 0.5), percentile(t.baseline[:], 0.99), percentile(t.baseline[:], 1),
+        percentile(t.inference[:], 0.5), percentile(t.inference[:], 0.99), percentile(t.inference[:], 1))
+    fmt.printfln("schedule test: measured GPU ms per frame slice p50 %.2f p99 %.2f max %.2f (budget %.1f)",
+        percentile(t.gpu_slices[:], 0.5), percentile(t.gpu_slices[:], 0.99), percentile(t.gpu_slices[:], 1),
+        model.settings.frame_budget_ms)
+    for r in t.greedy do obsidon.llm_release(r)
+    for r in t.seeded do obsidon.llm_release(r)
+    obsidon.llm_release(t.cancelled)
+    fmt.printfln("schedule test: %s", "PASS" if ok else "FAIL")
+    scene.failed = !ok
+    return true
 }
 
 bench_draw :: proc(s: ^obsidon.Scene) {}

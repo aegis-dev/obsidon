@@ -42,6 +42,14 @@ get_state_ptr :: proc() -> rawptr { return state }
 set_state_ptr :: proc(p: rawptr) { state = (^State)(p) }
 get_state_size :: proc() -> int { return size_of(State) }
 
+// Runs the models' schedulers: called once per frame by the engine, after
+// the frame was submitted.
+frame :: proc() {
+    for m in state.models {
+        scheduler_frame(m)
+    }
+}
+
 // Releases every model still loaded (engine shutdown).
 cleanup :: proc() {
     for len(state.models) > 0 {

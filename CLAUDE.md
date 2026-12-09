@@ -13,7 +13,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
     `shader.odin` (built-in shaders, `shader_rebuild`), `material.odin` (+ post effects)
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
   - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`, `llm_tokenize`,
-    `llm_detokenize`, `llm_chat_prompt`)
+    `llm_detokenize`, `llm_chat_prompt`; requests: `llm_generate` queues and returns at once, `llm_status`,
+    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`)
   - `lighting.odin`, `camera.odin`, `transform.odin`, `math.odin`
   - 2D overlay: `sprite.odin`, `text.odin`, `font.odin`, `shapes.odin` (rects, lines, circles),
     `animation.odin`, `particle.odin`
@@ -29,7 +30,9 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   reader), `quant.odin` (CPU dequantization, GPU weight layouts), `tokenizer.odin` (byte-level BPE, the Qwen2
   pre-tokenizer written out by hand, special tokens, ChatML), `reference.odin` (CPU f32 forward pass, the
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
-  list of dispatches and replayed per batch of rows), `wgsl/` (compute kernels; `//#NAME` sections pick
+  list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches),
+  `scheduler.odin` (requests, sequence slots, continuous batching, a pass spread over frames by a GPU time
+  budget calibrated with timestamp queries, GPU sampling, token readback by map callbacks), `wgsl/` (compute kernels; `//#NAME` sections pick
   variants and weight formats - never write that marker in a comment), `model.odin` (hyperparameters, weights in
   one storage buffer per tensor), `llm.odin` (state, `read_buffer_blocking` for tests). Plan: the game's
   `docs/plans/Embedded LLM.md`
@@ -39,7 +42,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   `--tokenize-test=examples/llm/tokenizer_qwen3.json`: tokens == llama.cpp's, recorded by `make_tokenizer_cases.py`;
   `--reference-test=examples/llm/reference_qwen3.json`: the CPU forward pass vs llama.cpp in f32, recorded by
   `make_reference_cases.py`; `--gpu-test=examples/llm/reference_qwen3.json`: the GPU pass, the same way, plus
-  batching checks)
+  batching checks; `--schedule-test=examples/llm/reference_qwen3.json [--budget=MS]`: requests through the
+  frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 
 ## Build / verify
@@ -96,9 +100,11 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   The LDR targets hold gamma-encoded values; the overlay blends in gamma space.
 - **Immediate mode**: draws, point/spot lights and overlay sprites are resubmitted every frame and the renderer
   keeps raw pointers to meshes/materials/textures until `end_frame` — never pass pointers to temporaries.
-- The device is created with the adapter's limits (`renderer.get_limits`): model tensors are bound whole
-  as storage buffers (hundreds of MB). Inference must never wait on the GPU during a frame
-  (`read_buffer_blocking` is for tests / tools only).
+- The device is created with the adapter's limits (`renderer.get_limits`) and TimestampQuery when available:
+  model tensors are bound whole as storage buffers (hundreds of MB). Inference must never wait on the GPU
+  during a frame (`read_buffer_blocking`, `gpu_forward_blocking` are for tests / tools only): `llm.frame()`
+  runs after `renderer.end_frame()`, polls finished maps, and submits at most `Llm_Settings.frame_budget_ms`
+  of compute work. A pass's row tables are uploaded once and must not change until its tokens are back.
 - Pipelines are created lazily per (shader, pass kind), so graphics settings can change at runtime
   (`apply_config` recreates targets and bind groups, only when a setting they depend on changed).
 - Bind groups: surface shaders use group 0 = frame layout (frame, draws, lights, sun shadow array,

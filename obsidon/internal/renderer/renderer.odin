@@ -163,6 +163,7 @@ Renderer_State :: struct {
     device:         wgpu.Device,
     queue:          wgpu.Queue,
     limits:         wgpu.Limits, // what the device was created with (adapter limits)
+    has_timestamps: bool,        // TimestampQuery enabled
     surface_config: wgpu.SurfaceConfiguration,
     surface_srgb:   bool,
     window:         glfw.WindowHandle,
@@ -295,6 +296,7 @@ get_instance :: proc() -> wgpu.Instance { return state.instance }
 get_device   :: proc() -> wgpu.Device { return state.device }
 get_queue    :: proc() -> wgpu.Queue { return state.queue }
 get_limits   :: proc() -> wgpu.Limits { return state.limits }
+has_timestamps :: proc() -> bool { return state.has_timestamps }
 
 get_state_ptr :: proc() -> rawptr { return state }
 set_state_ptr :: proc(p: rawptr) { state = (^Renderer_State)(p) }
@@ -362,11 +364,21 @@ init :: proc(window: glfw.WindowHandle, window_width: u32, window_height: u32, c
             wanted = limits
             state.limits = limits
         }
+        // GPU timing for compute work budgets (internal/llm), when available.
+        features: [1]wgpu.FeatureName
+        feature_count := 0
+        if wgpu.AdapterHasFeature(state.adapter, .TimestampQuery) {
+            features[feature_count] = .TimestampQuery
+            feature_count += 1
+            state.has_timestamps = true
+        }
         wgpu.AdapterRequestDevice(
             state.adapter,
             &wgpu.DeviceDescriptor{
                 label = "obsidon",
                 requiredLimits = &wanted if limits_status == .Success else nil,
+                requiredFeatureCount = uint(feature_count),
+                requiredFeatures = raw_data(features[:]),
                 uncapturedErrorCallbackInfo = {callback = on_error},
                 deviceLostCallbackInfo = {mode = .AllowProcessEvents, callback = on_lost},
             },

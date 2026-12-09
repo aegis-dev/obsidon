@@ -1,7 +1,9 @@
 // Y[r, o] = sum_i W[o, i] * X[r, i]   (W: P.n rows of P.k weights)
 // A workgroup computes OUTS outputs for ROWS input rows: TPO threads share one
 // output's dot product (coalesced weight reads), the weights are read once for
-// all ROWS rows. Dispatch: x = ceil(n / OUTS), y = ceil(rows / ROWS).
+// all ROWS rows. Big matrices are split into dispatches over output ranges
+// [P.extra, P.kv_heads) so no single dispatch overruns a frame's GPU budget.
+// Dispatch: x = ceil(range / OUTS), y = ceil(rows / ROWS).
 
 @group(0) @binding(1) var<storage, read> Info: array<u32>;
 @group(0) @binding(2) var<storage, read> W: array<u32>;
@@ -17,14 +19,15 @@ var<workgroup> partial: array<f32, 2048>; // ROWS * WG
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let o = wg.x * OUTS + li / TPO;
+    let o = P.extra + wg.x * OUTS + li / TPO;
+    let o_end = P.kv_heads;
     let t = li % TPO;
     let r0 = wg.y * ROWS;
     let rows = Info[P.rows_sel];
     let quads = P.k / 4u;
 
     var acc: array<f32, 8>;
-    if (o < P.n) {
+    if (o < o_end) {
         for (var i = t; i < quads; i += TPO) {
             let w = w_quad(o * P.k + i * 4u);
             for (var r = 0u; r < ROWS; r++) {
@@ -46,7 +49,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
     }
-    if (t == 0u && o < P.n) {
+    if (t == 0u && o < o_end) {
         for (var r = 0u; r < ROWS; r++) {
             if (r0 + r < rows) {
                 Y[(r0 + r) * P.n + o] = partial[r * WG + li];

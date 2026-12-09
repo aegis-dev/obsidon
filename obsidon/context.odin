@@ -156,6 +156,7 @@ frame :: proc() -> bool {
         renderer.request_screenshot(core.auto_screenshot, window_image)
     }
     renderer.end_frame()
+    llm.frame() // language model work after the frame's rendering (never waits)
     core.frame_count += 1
     if core.auto_screenshot != "" && core.frame_count > core.auto_screenshot_frame {
         return false
