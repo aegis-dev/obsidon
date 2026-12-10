@@ -17,7 +17,9 @@ package llm_bench
 // --schedule-test=FILE.json runs requests through the frame scheduler while
 // frames keep coming: llama.cpp's greedy texts must come out exactly, same
 // seeds the same text, a cancel must stick; frame times with and without
-// inference are compared. --budget=MS sets the GPU time per frame.
+// inference are compared. --budget=MS sets the GPU time per frame;
+// --max-budget=MS [--slowdown=F] makes it adaptive (up to MS while frames get
+// at most F slower, default 0.1).
 // --decide-test=FILE.json runs one-pass decisions (llm_decide) on lettered
 // cases (Space Sim Neo's tools/piloteval/export_choices.py: system, user,
 // answers, accept) through the scheduler and reports the accuracy per track,
@@ -55,6 +57,8 @@ Bench_Scene :: struct {
     cross_checks:   int,
     dec:            Decide_Test,
     budget_ms:      f32,
+    max_budget_ms:  f32,
+    slowdown:       f32,
     sched:          Schedule_Test,
     model:       ^obsidon.Llm_Model,
     failed:      bool,
@@ -81,6 +85,12 @@ main :: proc() {
             scene.cross_checks, _ = strconv.parse_int(arg[len("--cross-checks="):])
         } else if strings.has_prefix(arg, "--decide-out=") {
             scene.decide_out = arg[len("--decide-out="):]
+        } else if strings.has_prefix(arg, "--max-budget=") {
+            v, _ := strconv.parse_f64(arg[len("--max-budget="):])
+            scene.max_budget_ms = f32(v)
+        } else if strings.has_prefix(arg, "--slowdown=") {
+            v, _ := strconv.parse_f64(arg[len("--slowdown="):])
+            scene.slowdown = f32(v)
         } else if strings.has_prefix(arg, "--budget=") {
             v, _ := strconv.parse_f64(arg[len("--budget="):])
             scene.budget_ms = f32(v)
@@ -112,6 +122,10 @@ bench_create :: proc(s: ^obsidon.Scene) {
     settings := obsidon.LLM_DEFAULT_SETTINGS
     if scene.budget_ms > 0 {
         settings.frame_budget_ms = scene.budget_ms
+    }
+    if scene.max_budget_ms > 0 {
+        settings.max_frame_budget_ms = scene.max_budget_ms
+        settings.max_frame_slowdown = scene.slowdown if scene.slowdown > 0 else 0.1
     }
     model, ok := obsidon.llm_load(scene.model_path, settings)
     if !ok {
@@ -587,8 +601,8 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
     if !all_done && t.frame < SCHEDULE_TIMEOUT_FRAMES {
         if t.frame % 120 == 0 {
             st := obsidon.llm_stats(model)
-            fmt.printfln("schedule test: frame %d, running %d, queued %d, %d tokens, %.1f tokens/s, GPU %.2f ms/frame",
-                t.frame, st.running, st.queued, st.generated_tokens, st.tokens_per_second, st.gpu_ms_frame)
+            fmt.printfln("schedule test: frame %d, running %d, queued %d, %d tokens, %.1f tokens/s, GPU %.2f ms/frame, budget %.1f ms",
+                t.frame, st.running, st.queued, st.generated_tokens, st.tokens_per_second, st.gpu_ms_frame, st.budget_ms)
         }
         return false
     }
@@ -630,9 +644,9 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
     fmt.printfln("schedule test: frame ms without inference p50 %.2f p99 %.2f max %.2f; with inference p50 %.2f p99 %.2f max %.2f",
         percentile(t.baseline[:], 0.5), percentile(t.baseline[:], 0.99), percentile(t.baseline[:], 1),
         percentile(t.inference[:], 0.5), percentile(t.inference[:], 0.99), percentile(t.inference[:], 1))
-    fmt.printfln("schedule test: measured GPU ms per frame slice p50 %.2f p99 %.2f max %.2f (budget %.1f)",
+    fmt.printfln("schedule test: measured GPU ms per frame slice p50 %.2f p99 %.2f max %.2f (budget %.1f, now %.1f; frame ms idle %.2f, busy %.2f)",
         percentile(t.gpu_slices[:], 0.5), percentile(t.gpu_slices[:], 0.99), percentile(t.gpu_slices[:], 1),
-        model.settings.frame_budget_ms)
+        model.settings.frame_budget_ms, st.budget_ms, st.frame_ms_idle, st.frame_ms_busy)
     for r in t.greedy do obsidon.llm_release(r)
     for r in t.seeded do obsidon.llm_release(r)
     obsidon.llm_release(t.cancelled)

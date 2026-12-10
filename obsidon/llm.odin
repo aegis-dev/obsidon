@@ -162,10 +162,18 @@ llm_stats :: proc(model: ^Llm_Model) -> Llm_Stats {
     return model.sched.stats if model.sched != nil else {}
 }
 
-// GPU time per frame spent on inference (Llm_Settings.frame_budget_ms), from
-// the next frame on: e.g. more while a player waits for a reply.
+// GPU time per frame spent on inference (Llm_Settings.frame_budget_ms; the
+// minimum when the budget is adaptive), from the next frame on.
 llm_set_frame_budget :: proc(model: ^Llm_Model, ms: f32) {
     if ms > 0 {
         model.settings.frame_budget_ms = ms
     }
+}
+
+// Adaptive budget: inference may take up to max_ms per frame as long as frames
+// get at most `slowdown` slower (0.1 = 10%) than without inference - vsync
+// slack and idle GPU time go to the model. max_ms 0: the fixed budget.
+llm_set_adaptive_budget :: proc(model: ^Llm_Model, max_ms: f32, slowdown: f32) {
+    model.settings.max_frame_budget_ms = max_ms
+    model.settings.max_frame_slowdown = slowdown
 }

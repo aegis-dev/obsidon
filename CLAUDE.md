@@ -14,7 +14,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
   - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`, `llm_tokenize`,
     `llm_detokenize`, `llm_chat_prompt`; requests: `llm_generate` queues and returns at once, `llm_status`,
-    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`; decisions:
+    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`,
+    `llm_set_adaptive_budget` (up to a ceiling while frames stay within a slowdown of the idle frame time); decisions:
     `llm_decide` (one pass over the prompt, the answer restricted to the first tokens of up to 15 answers such
     as "A" / "B"), `llm_decision`, `llm_decision_probs`)
   - `lighting.odin`, `camera.odin`, `transform.odin`, `math.odin`
@@ -113,7 +114,8 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   model tensors are bound whole as storage buffers (hundreds of MB). Inference must never wait on the GPU
   during a frame (`read_buffer_blocking`, `gpu_forward_blocking` are for tests / tools only): `llm.frame()`
   runs after `renderer.end_frame()`, polls finished maps, and submits at most `Llm_Settings.frame_budget_ms`
-  of compute work. A pass's row tables are uploaded once and must not change until its tokens are back.
+  of compute work (adaptive: `Llm_Settings.max_frame_budget_ms` / `max_frame_slowdown`, `adapt_budget` in
+  `scheduler.odin`). A pass's row tables are uploaded once and must not change until its tokens are back.
 - WGSL kernels: never index a private (function) array with a loop variable in a hot loop - drivers put it in
   scratch memory (the tiled matmul ran 2.6x slower that way); use named vec4 accumulators. Profile with the
   bench's `--profile` before and after a kernel change.

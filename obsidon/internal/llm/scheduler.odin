@@ -86,6 +86,9 @@ Stats :: struct {
     prompt_tokens:    int,
     passes:           int,
     gpu_ms_frame:     f32, // measured GPU time of the last timed frame slice
+    budget_ms:        f32, // the frame budget in use (adaptive or fixed)
+    frame_ms_idle:    f32, // frame time without inference (adaptive budget's reference)
+    frame_ms_busy:    f32, // frame time with inference
     tokens_per_second: f32, // generated tokens, recent average
     work_bytes:       int,  // KV cache + activations on the GPU
 }
@@ -145,6 +148,14 @@ Scheduler :: struct {
     stats:      Stats,
     rate_time:  time.Time,
     rate_count: int,
+
+    // Adaptive frame budget (adapt_budget)
+    budget_ms:   f32,
+    ceiling_ms:  f32,      // after a cut: growth stops here for a while
+    last_frame:  time.Time,
+    idle_ms:     f64,      // frame interval EMAs
+    busy_ms:     f64,
+    busy_frames: int,
 }
 
 scheduler_create :: proc(m: ^Model) -> (s: ^Scheduler, ok: bool) {
@@ -170,6 +181,8 @@ scheduler_create :: proc(m: ^Model) -> (s: ^Scheduler, ok: bool) {
     s.ns_per_byte = {1.0 / 20.0, 1.0 / 20.0} // 20 GB/s until measured
     s.stats.work_bytes = gpu.gpu_bytes
     s.rate_time = time.now()
+    s.budget_ms = m.settings.frame_budget_ms
+    s.ceiling_ms = max(m.settings.max_frame_budget_ms, m.settings.frame_budget_ms)
     return s, true
 }
 
@@ -393,6 +406,7 @@ scheduler_frame :: proc(m: ^Model) {
     if s == nil {
         return
     }
+    adapt_budget(m, s)
     // Callbacks of finished mappings run in here; never waits.
     wgpu.DevicePoll(renderer.get_device(), false)
     wgpu.InstanceProcessEvents(renderer.get_instance())
@@ -423,6 +437,54 @@ scheduler_frame :: proc(m: ^Model) {
         s.rate_count = 0
         s.rate_time = time.now()
     }
+}
+
+// The frame budget: fixed (frame_budget_ms), or adaptive - grows slowly
+// while frames with inference stay within max_frame_slowdown of the frame
+// time without it, is cut when they get slower. Under vsync a frame that
+// misses the refresh doubles, so after a cut growth stops just below the
+// budget that was too much, and that ceiling only rises again slowly.
+@(private)
+adapt_budget :: proc(m: ^Model, s: ^Scheduler) {
+    now := time.now()
+    dt := time.duration_milliseconds(time.diff(s.last_frame, now))
+    first := s.last_frame == {}
+    s.last_frame = now
+    lo := m.settings.frame_budget_ms
+    hi := m.settings.max_frame_budget_ms
+    if hi <= lo || m.settings.max_frame_slowdown <= 0 {
+        s.budget_ms = lo // fixed (llm_set_frame_budget may have changed it)
+        s.stats.budget_ms = lo
+        return
+    }
+    if first || dt <= 0 || dt > 250 {
+        return // first frame, or a hitch (loading): not a frame time
+    }
+    busy := len(s.queue) > 0 || s.phase != .Idle
+    for o in s.slot_owner {
+        busy = busy || o >= 0
+    }
+    if !busy {
+        s.idle_ms = dt if s.idle_ms == 0 else s.idle_ms * 0.95 + dt * 0.05
+        s.busy_frames = 0
+    } else {
+        s.busy_ms = dt if s.busy_frames == 0 else s.busy_ms * 0.8 + dt * 0.2
+        s.busy_frames += 1
+        if s.idle_ms > 0 && s.busy_frames >= 8 && s.busy_frames % 4 == 0 {
+            if s.busy_ms <= s.idle_ms * f64(1 + m.settings.max_frame_slowdown) {
+                s.budget_ms = min(s.budget_ms + 0.1 * lo, s.ceiling_ms, hi)
+            } else {
+                s.ceiling_ms = max(s.budget_ms * 0.85, lo)
+                s.budget_ms = max(s.budget_ms * 0.7, lo)
+                s.busy_frames = 0 // let the frame time settle
+            }
+        }
+    }
+    s.ceiling_ms = min(s.ceiling_ms + 0.002 * lo, hi) // a cut is forgotten over a few seconds
+    s.budget_ms = clamp(s.budget_ms, lo, hi)
+    s.stats.budget_ms = s.budget_ms
+    s.stats.frame_ms_idle = f32(s.idle_ms)
+    s.stats.frame_ms_busy = f32(s.busy_ms)
 }
 
 // Queued requests take free slots, oldest first.
@@ -512,7 +574,7 @@ encode_slice :: proc(m: ^Model, s: ^Scheduler) {
         positions += r.pos + 1
     }
     avg_positions := f64(positions) / f64(max(rows, 1))
-    budget := f64(m.settings.frame_budget_ms) * 1e6 / scale // bytes this frame
+    budget := f64(s.budget_ms) * 1e6 / scale // bytes this frame
     first := s.next_dispatch
     last := first
     spent: f64

@@ -40,7 +40,12 @@ Arch :: enum {
 Settings :: struct {
     max_sequences:   int, // requests decoded together in one batch
     context_size:    int, // tokens per sequence (prompt + reply)
-    frame_budget_ms: f32, // GPU time per frame for inference
+    frame_budget_ms: f32, // GPU time per frame for inference (the minimum when adaptive)
+    // Adaptive budget: up to max_frame_budget_ms while the frame time stays
+    // within max_frame_slowdown (e.g. 0.1 = 10%) of the frame time without
+    // inference - vsync slack and idle GPU time go to the model. 0: fixed.
+    max_frame_budget_ms: f32,
+    max_frame_slowdown:  f32,
 }
 
 DEFAULT_SETTINGS :: Settings{max_sequences = 4, context_size = 1024, frame_budget_ms = 2}
