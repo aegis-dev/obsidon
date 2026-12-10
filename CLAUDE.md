@@ -14,7 +14,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
   - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`, `llm_tokenize`,
     `llm_detokenize`, `llm_chat_prompt`; requests: `llm_generate` queues and returns at once, `llm_status`,
-    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`)
+    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`)
   - `lighting.odin`, `camera.odin`, `transform.odin`, `math.odin`
   - 2D overlay: `sprite.odin`, `text.odin`, `font.odin`, `shapes.odin` (rects, lines, circles),
     `animation.odin`, `particle.odin`
