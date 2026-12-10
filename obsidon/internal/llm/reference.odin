@@ -151,11 +151,16 @@ row_dot :: proc(w: ^Ref_Weight, row: int, x: []f32) -> f32 {
         }
         return sum
     case:
-        tmp := make([]f32, n, context.temp_allocator)
-        dequantize(w.type, w.raw, row * n, tmp)
+        // A stack buffer: this runs on thread pool workers, whose temp
+        // allocator isn't set up (the allocation came back empty).
+        chunk: [256]f32
         sum: f32
-        for j in 0..<n {
-            sum += tmp[j] * x[j]
+        for j0 := 0; j0 < n; j0 += len(chunk) {
+            m := min(len(chunk), n - j0)
+            dequantize(w.type, w.raw, row * n + j0, chunk[:m])
+            for j in 0..<m {
+                sum += chunk[j] * x[j0 + j]
+            }
         }
         return sum
     }

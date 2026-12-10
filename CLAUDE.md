@@ -30,7 +30,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   (submission, shadow views, all passes), `wgsl/` (SSAO, blur, bloom, lens streaks, tonemap, blit, overlay, debug view)
 - `obsidon/internal/window/` (GLFW, input), `obsidon/internal/audio/`
 - `obsidon/internal/llm/` — LLM inference on the renderer's device (`renderer.get_device`): `gguf.odin` (GGUF
-  reader), `quant.odin` (CPU dequantization, GPU weight layouts), `tokenizer.odin` (byte-level BPE, the Qwen2
+  reader), `quant.odin` (CPU dequantization, GPU weight layouts: Q8_0 repacked, Q4_K as in
+  the file, Q6_K padded to 212-byte blocks; `weights.wgsl` sections decode them), `tokenizer.odin` (byte-level BPE, the Qwen2
   pre-tokenizer written out by hand, special tokens, ChatML), `reference.odin` (CPU f32 forward pass, the
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
@@ -53,7 +54,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
   accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
-  0 for pure latency), speed; `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
+  0 for pure latency), speed; `--gpu-vs-cpu=examples/llm/reference_qwen3.json`: the GPU pass against the CPU
+  reference on the loaded model's own weights (any format: checks the GPU decoders); `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
   (same answers, fewer prompt tokens); `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
   dispatch) - the first thing to run before touching a kernel)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions

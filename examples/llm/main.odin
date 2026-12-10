@@ -28,6 +28,9 @@ package llm_bench
 // --prefix-test=FILE.json runs the first 16 lettered cases one after another
 // without and with prefix reuse: picks and probabilities must agree, fewer
 // prompt tokens are read.
+// --gpu-vs-cpu=FILE.json feeds the reference cases' prompts and steps through
+// the CPU reference pass and the GPU pass of the loaded model (any weight
+// format, e.g. Q4_K_M) and compares them: the GPU decoders against the CPU's.
 // --profile times every dispatch of one pass (GPU timestamps, blocking) for
 // 1 and 64 rows and prints the time per kernel kind with its throughput.
 
@@ -56,6 +59,7 @@ Bench_Scene :: struct {
     schedule_test:  string,
     decide_test:    string,
     profile:        bool,
+    gpu_vs_cpu:     string,
     prefix_test:    string,
     pre:            Prefix_Test,
     decide_out:     string,
@@ -80,6 +84,8 @@ main :: proc() {
             scene.model_path = arg[len("--model="):]
         } else if strings.has_prefix(arg, "--prefix-test=") {
             scene.prefix_test = arg[len("--prefix-test="):]
+        } else if strings.has_prefix(arg, "--gpu-vs-cpu=") {
+            scene.gpu_vs_cpu = arg[len("--gpu-vs-cpu="):]
         } else if arg == "--profile" {
             scene.profile = true
         } else if arg == "--check" {
@@ -158,6 +164,9 @@ bench_create :: proc(s: ^obsidon.Scene) {
         scene.failed = true
     }
     if scene.gpu_test != "" && !gpu_test(model, scene.gpu_test) {
+        scene.failed = true
+    }
+    if scene.gpu_vs_cpu != "" && !gpu_vs_cpu_test(model, scene.gpu_vs_cpu) {
         scene.failed = true
     }
     if scene.profile && !profile_pass(model) {
@@ -1061,4 +1070,82 @@ prefix_test_update :: proc(scene: ^Bench_Scene) -> bool {
     prompt := obsidon.llm_chat_prompt(model, c.system, c.user, context.temp_allocator)
     t.request = obsidon.llm_decide(model, prompt, c.answers)
     return false
+}
+
+// ---------------------------------------------------------------------------
+// --gpu-vs-cpu: the GPU pass against the CPU reference on the same weights
+// ---------------------------------------------------------------------------
+
+GPU_VS_CPU_TOLERANCE :: 0.03 // nats over the CPU's top 5; the GPU keeps keys / values in f16
+
+gpu_vs_cpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
+    data, err := os.read_entire_file(path, context.allocator)
+    if err != nil {
+        fmt.printfln("gpu vs cpu: can't read %s", path)
+        return false
+    }
+    defer delete(data)
+    cases: []Reference_Case
+    if json.unmarshal(data, &cases) != nil {
+        return false
+    }
+    ref, ok := llm.reference_create(model, 512)
+    if !ok {
+        return false
+    }
+    defer llm.reference_destroy(ref)
+    c, cok := llm.gpu_context_create(model, max_rows = 64, slots = 1, n_ctx = 512)
+    if !cok {
+        return false
+    }
+    defer llm.gpu_context_destroy(c)
+    cpu := make([]f32, model.hp.n_vocab)
+    defer delete(cpu)
+    lc := make([]f64, model.hp.n_vocab)
+    defer delete(lc)
+    lg := make([]f64, model.hp.n_vocab)
+    defer delete(lg)
+    steps, same := 0, 0
+    worst: f64
+    for rc in cases {
+        prompt := obsidon.llm_tokenize(model, rc.prompt, context.temp_allocator)
+        tokens := make([dynamic]obsidon.Llm_Token, context.temp_allocator)
+        append(&tokens, ..prompt)
+        for st in rc.steps[:len(rc.steps) - 1] {
+            append(&tokens, st.id)
+        }
+        // CPU: token by token; GPU: the prompt as one batch, then token by token.
+        gpu := gpu_prefill(c, prompt, 0)
+        for pos in 0..<len(tokens) {
+            llm.reference_forward(ref, tokens[pos], pos, cpu)
+            if pos >= len(prompt) {
+                gpu = llm.gpu_forward_blocking(c, {{token = tokens[pos], pos = pos, slot = 0}}, {0})
+            }
+            if pos < len(prompt) - 1 {
+                continue
+            }
+            log_softmax(cpu, lc)
+            log_softmax(gpu, lg)
+            top := make([dynamic]int, context.temp_allocator)
+            for _ in 0..<5 {
+                best := -1
+                for i in 0..<len(lc) {
+                    if !slice.contains(top[:], i) && (best < 0 || lc[i] > lc[best]) do best = i
+                }
+                append(&top, best)
+            }
+            gbest := 0
+            for i in 1..<len(lg) {
+                if lg[i] > lg[gbest] do gbest = i
+            }
+            steps += 1
+            same += 1 if gbest == top[0] else 0
+            for t in top {
+                worst = max(worst, abs(lc[t] - lg[t]))
+            }
+        }
+    }
+    pass := worst < GPU_VS_CPU_TOLERANCE && same == steps
+    fmt.printfln("gpu vs cpu: %s - %d / %d greedy picks same, max log-prob diff %.4f (CPU top 5)", "PASS" if pass else "FAIL", same, steps, worst)
+    return pass
 }

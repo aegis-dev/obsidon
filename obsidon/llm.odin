@@ -26,7 +26,7 @@ package obsidon
 //     obsidon.llm_destroy(model)
 //
 // Load after the game started (in Scene.on_create or later). Supported weight
-// formats so far: F32, F16, BF16, Q8_0.
+// formats so far: F32, F16, BF16, Q8_0, Q4_K, Q6_K (Q4_K_M files).
 
 import "internal/llm"
 
