@@ -66,7 +66,7 @@ Tokenizer :: struct {
     template:    Chat_Template,
     bos, eos:    Token,
     eot:         Token, // end of turn (<|im_end|>), stops generation like eos
-    think_start: Token, // <think> if the model has it
+    think_start: Token, // <think> if the model has it and its chat template thinks (else TOKEN_NONE)
     add_bos:     bool,
     byte_rune:   [256]rune,
     rune_byte:   map[rune]u8,
@@ -147,6 +147,12 @@ tokenizer_init :: proc(t: ^Tokenizer, g: ^Gguf) -> bool {
     t.eot = t.ids["<|im_end|>"] or_else TOKEN_NONE
     t.think_start = t.ids["<think>"] or_else TOKEN_NONE
     template := gguf_get_string(g, "tokenizer.chat_template")
+    if !strings.contains(template, "<think>") {
+        // The token alone isn't enough: some models carry it in the vocab but
+        // their template never thinks (MNN-Pocket); an empty think block would
+        // be a prompt they never saw.
+        t.think_start = TOKEN_NONE
+    }
     t.template = .ChatML if strings.contains(template, "<|im_start|>") else .None
     build_byte_map(t)
     return true
