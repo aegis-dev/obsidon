@@ -17,7 +17,7 @@ const TPO: u32 = WG / OUTS;
 // pass's rows, so decoding one or a few sequences wastes no accumulators or
 // reductions.
 
-var<workgroup> partial: array<f32, 2048>; // ROWS * WG (at most)
+var<workgroup> partial: array<f32, ROWS * WG>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
