@@ -13,9 +13,11 @@
 const WG: u32 = 256u;
 const OUTS: u32 = 4u;
 const TPO: u32 = WG / OUTS;
-const ROWS: u32 = 8u;
+// ROWS comes from a section (R1, R2, R4, R8): the smallest that holds the
+// pass's rows, so decoding one or a few sequences wastes no accumulators or
+// reductions.
 
-var<workgroup> partial: array<f32, 2048>; // ROWS * WG
+var<workgroup> partial: array<f32, 2048>; // ROWS * WG (at most)
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -57,3 +59,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
     }
 }
+
+//#R8
+const ROWS: u32 = 8u;
+
+//#R4
+const ROWS: u32 = 4u;
+
+//#R2
+const ROWS: u32 = 2u;
+
+//#R1
+const ROWS: u32 = 1u;

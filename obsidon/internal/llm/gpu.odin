@@ -35,17 +35,23 @@ import "../renderer"
 PRELUDE_WGSL     :: string(#load("wgsl/prelude.wgsl"))
 WEIGHTS_WGSL     :: string(#load("wgsl/weights.wgsl"))
 MATMUL_WGSL      :: string(#load("wgsl/matmul.wgsl"))
+MATMUL_TILED_WGSL :: string(#load("wgsl/matmul_tiled.wgsl"))
 EMBED_WGSL       :: string(#load("wgsl/embed.wgsl"))
 RMS_NORM_WGSL    :: string(#load("wgsl/rms_norm.wgsl"))
 ROPE_WGSL        :: string(#load("wgsl/rope.wgsl"))
 KV_STORE_WGSL    :: string(#load("wgsl/kv_store.wgsl"))
 ATTENTION_WGSL   :: string(#load("wgsl/attention.wgsl"))
+ATTENTION_TILED_WGSL :: string(#load("wgsl/attention_tiled.wgsl"))
 ELEMENTWISE_WGSL :: string(#load("wgsl/elementwise.wgsl"))
 SAMPLE_WGSL      :: string(#load("wgsl/sample.wgsl"))
 
 WORKGROUP :: 256
 MATMUL_OUTS :: 4 // matmul.wgsl OUTS
-MATMUL_ROWS :: 8 // matmul.wgsl ROWS
+MATMUL_ROWS :: 8 // matmul.wgsl ROWS (section R8)
+SMALL_SECTIONS := [3]string{"R1", "R2", "R4"} // matmul.wgsl for passes of 1, 2, 3-4 rows
+MATMUL_TILE :: 64 // matmul_tiled.wgsl TO = TR
+TILED_MIN_ROWS :: MATMUL_ROWS + 1 // passes with this many rows use the tiled kernels
+ATTENTION_QUERIES :: 16 // attention_tiled.wgsl Q_PER_WG
 PARAMS_STRIDE :: 256 // uniform offset alignment
 MATMUL_CHUNK_BYTES :: 8 << 20 // bigger weight matrices are split into dispatches of about this size
 MAX_CONTEXT :: 4096 // attention keeps a row's scores in workgroup memory
@@ -83,6 +89,15 @@ Dispatch :: struct {
     label:      string,
     pipeline:   wgpu.ComputePipeline,
     bind_group: wgpu.BindGroup,
+    // The tiled kernel for passes of TILED_MIN_ROWS rows or more (matmul,
+    // attention): x = tiled_x, y = ceil(rows / tiled_rows). Its own bind
+    // group: automatic layouts belong to one pipeline.
+    tiled_pipeline:   wgpu.ComputePipeline,
+    tiled_bind_group: wgpu.BindGroup,
+    tiled_x:          int,
+    tiled_rows:       int,
+    // Matmul: kernels for passes of 1, 2 or 4 rows (decoding; SMALL_SECTIONS)
+    small: [3]struct { pipeline: wgpu.ComputePipeline, bind_group: wgpu.BindGroup },
     grid:       Grid,
     rows_sel:   int,
     per_row:    int,
@@ -167,11 +182,13 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     source: string
     switch kernel {
     case "matmul":      source = MATMUL_WGSL
+    case "matmul_tiled": source = MATMUL_TILED_WGSL
     case "embed":       source = EMBED_WGSL
     case "rms_norm":    source = RMS_NORM_WGSL
     case "rope":        source = ROPE_WGSL
     case "kv_store":    source = KV_STORE_WGSL
     case "attention":   source = ATTENTION_WGSL
+    case "attention_tiled": source = ATTENTION_TILED_WGSL
     case "elementwise": source = ELEMENTWISE_WGSL
     case "sample":      source = SAMPLE_WGSL
     case: panic("llm: unknown kernel")
@@ -210,6 +227,26 @@ add_dispatch :: proc(c: ^Gpu_Context, label: string, pipeline: wgpu.ComputePipel
     resize(&c.params_cpu, offset + PARAMS_STRIDE)
     (^Kernel_Params)(&c.params_cpu[offset])^ = p
 
+    bind_group := make_bind_group(c, label, pipeline, offset, buffers)
+    append(&c.graph, Dispatch{
+        label = strings.clone(label), pipeline = pipeline, bind_group = bind_group,
+        grid = grid, rows_sel = rows_sel, per_row = per_row, cost_fixed = cost_fixed, cost_row = cost_row,
+    })
+}
+
+// Gives the last dispatch a tiled variant for big passes (same parameters).
+@(private)
+add_tiled :: proc(c: ^Gpu_Context, pipeline: wgpu.ComputePipeline, buffers: []wgpu.Buffer, x: int, rows_per_group: int) {
+    d := &c.graph[len(c.graph) - 1]
+    d.tiled_pipeline = pipeline
+    d.tiled_bind_group = make_bind_group(c, d.label, pipeline, len(c.params_cpu) - PARAMS_STRIDE, buffers)
+    d.tiled_x = x
+    d.tiled_rows = rows_per_group
+}
+
+// Bind group of a dispatch: its Kernel_Params slot at `offset`, then `buffers`.
+@(private)
+make_bind_group :: proc(c: ^Gpu_Context, label: string, pipeline: wgpu.ComputePipeline, offset: int, buffers: []wgpu.Buffer) -> wgpu.BindGroup {
     entries := make([dynamic]wgpu.BindGroupEntry, context.temp_allocator)
     append(&entries, wgpu.BindGroupEntry{binding = 0, buffer = c.params, offset = u64(offset), size = size_of(Kernel_Params)})
     for buffer, i in buffers {
@@ -218,16 +255,12 @@ add_dispatch :: proc(c: ^Gpu_Context, label: string, pipeline: wgpu.ComputePipel
         }
     }
     layout := wgpu.ComputePipelineGetBindGroupLayout(pipeline, 0)
-    bind_group := wgpu.DeviceCreateBindGroup(renderer.get_device(), &wgpu.BindGroupDescriptor{
+    defer wgpu.BindGroupLayoutRelease(layout)
+    return wgpu.DeviceCreateBindGroup(renderer.get_device(), &wgpu.BindGroupDescriptor{
         label      = label,
         layout     = layout,
         entryCount = uint(len(entries)),
         entries    = raw_data(entries),
-    })
-    wgpu.BindGroupLayoutRelease(layout)
-    append(&c.graph, Dispatch{
-        label = strings.clone(label), pipeline = pipeline, bind_group = bind_group,
-        grid = grid, rows_sel = rows_sel, per_row = per_row, cost_fixed = cost_fixed, cost_row = cost_row,
     })
 }
 
@@ -244,7 +277,8 @@ layer_tensor :: proc(m: ^Model, layer: int, name: string) -> ^Tensor {
 add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y: wgpu.Buffer, rows_sel := ROWS_ALL) {
     k, n := w.dims[0], w.dims[1]
     assert(k % 4 == 0)
-    pipeline := get_pipeline(c, "matmul", "", w.type, true)
+    pipeline := get_pipeline(c, "matmul", "R8", w.type, true)
+    tiled := get_pipeline(c, "matmul_tiled", "", w.type, true)
     chunks := max(1, (w.bytes + MATMUL_CHUNK_BYTES - 1) / MATMUL_CHUNK_BYTES)
     per_chunk := ((n + chunks - 1) / chunks + MATMUL_OUTS - 1) / MATMUL_OUTS * MATMUL_OUTS
     for first := 0; first < n; first += per_chunk {
@@ -252,6 +286,12 @@ add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y
         share := f64(last - first) / f64(n)
         add_dispatch(c, label, pipeline, {n = u32(n), k = u32(k), aux = u32(w.aux), extra = u32(first), kv_heads = u32(last)},
             .Matmul, rows_sel, last - first, {c.info, w.buffer, x, y}, f64(w.bytes) * share, f64(k + n) * 4 * share)
+        add_tiled(c, tiled, {c.info, w.buffer, x, y}, (last - first + MATMUL_TILE - 1) / MATMUL_TILE, MATMUL_TILE)
+        d := &c.graph[len(c.graph) - 1]
+        for &small, i in d.small {
+            small.pipeline = get_pipeline(c, "matmul", SMALL_SECTIONS[i], w.type, true)
+            small.bind_group = make_bind_group(c, label, small.pipeline, len(c.params_cpu) - PARAMS_STRIDE, {c.info, w.buffer, x, y})
+        }
     }
 }
 
@@ -303,7 +343,8 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
     c.up = make_storage(c, "llm up", R * ff * 4)
     c.x_out = make_storage(c, "llm x out", R * d * 4)
     c.h_out = make_storage(c, "llm h out", R * d * 4)
-    c.logits = make_storage(c, "llm logits", R * hp.n_vocab * 4)
+    // Logits only for output rows: at most one per sequence slot in a pass.
+    c.logits = make_storage(c, "llm logits", slots * hp.n_vocab * 4)
     c.info = make_storage(c, "llm info", 16)
     c.rows = make_storage(c, "llm rows", R * 16)
     c.out_index = make_storage(c, "llm out index", R * 4)
@@ -357,6 +398,11 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
             .Heads_Rows, ROWS_ALL, n_head, {nil, c.rows, c.q, c.k_cache[l], c.v_cache[l], c.attn},
             0, f64(n_head * (hd + hdv)) * 2) // keys + values per position
         c.graph[len(c.graph) - 1].per_position = true
+        group := n_head / n_kv
+        if hd == 128 && hdv == 128 && n_head % n_kv == 0 && ATTENTION_QUERIES % group == 0 {
+            add_tiled(c, get_pipeline(c, "attention_tiled", ""), {c.info, c.rows, c.q, c.k_cache[l], c.v_cache[l], c.attn},
+                n_kv, ATTENTION_QUERIES / group)
+        }
         add_matmul(c, "attn out", layer_tensor(m, l, "attn_output.weight"), c.attn, c.h)
         add_elementwise(c, "residual", "ADD", d, {c.info, c.h, c.x})
         add_rms_norm(c, "ffn norm", layer_tensor(m, l, "ffn_norm.weight"), c.x, c.h, d)
@@ -383,6 +429,14 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
 gpu_context_destroy :: proc(c: ^Gpu_Context) {
     for d in c.graph {
         wgpu.BindGroupRelease(d.bind_group)
+        if d.tiled_bind_group != nil {
+            wgpu.BindGroupRelease(d.tiled_bind_group)
+        }
+        for small in d.small {
+            if small.bind_group != nil {
+                wgpu.BindGroupRelease(small.bind_group)
+            }
+        }
         delete(d.label)
     }
     delete(c.graph)
@@ -431,7 +485,7 @@ Choice_Row    :: [CHOICE_STRIDE]u32
 // next submit: a pass may span several submits, but its tables must not be
 // uploaded again until it finished.
 gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int, sampling: []Sample_Row = nil, choices: []Choice_Row = nil) {
-    assert(len(rows) > 0 && len(rows) <= c.max_rows && len(outputs) <= len(rows))
+    assert(len(rows) > 0 && len(rows) <= c.max_rows && len(outputs) <= len(rows) && len(outputs) <= c.slots)
     queue := renderer.get_queue()
     info := [4]u32{u32(len(rows)), u32(len(outputs)), 0, 0}
     wgpu.QueueWriteBuffer(queue, c.info, 0, &info, size_of(info))
@@ -465,10 +519,15 @@ gpu_dispatch_cost :: proc(c: ^Gpu_Context, i: int, rows: int, outputs: int, posi
         return 0
     }
     fixed := d.cost_fixed
+    tiled := n >= TILED_MIN_ROWS && d.tiled_pipeline != nil
     if d.grid == .Matmul {
-        fixed *= f64((n + MATMUL_ROWS - 1) / MATMUL_ROWS) // weights are read once per tile of rows
+        tile := d.tiled_rows if tiled else MATMUL_ROWS
+        fixed *= f64((n + tile - 1) / tile) // weights are read once per tile of rows
     }
     per_row := d.cost_row * (positions if d.per_position else 1)
+    if tiled && d.per_position {
+        per_row /= f64(ATTENTION_QUERIES) // keys and values read once per block of queries
+    }
     return fixed + f64(n) * per_row
 }
 
@@ -481,21 +540,31 @@ gpu_pass_encode :: proc(c: ^Gpu_Context, pass: wgpu.ComputePassEncoder, rows: in
             continue
         }
         x, y: u32 = 1, 1
+        pipeline, bind_group := d.pipeline, d.bind_group
         switch d.grid {
         case .Threads:
             x = u32((n * d.per_row + WORKGROUP - 1) / WORKGROUP)
         case .Matmul:
             x = u32((d.per_row + MATMUL_OUTS - 1) / MATMUL_OUTS)
             y = u32((n + MATMUL_ROWS - 1) / MATMUL_ROWS)
+            if n <= 4 && d.small[0].pipeline != nil {
+                small := d.small[0 if n == 1 else (1 if n == 2 else 2)]
+                pipeline, bind_group = small.pipeline, small.bind_group
+            }
         case .Workgroups:
             x = u32(n * d.per_row)
         case .Heads_Rows:
             x = u32(d.per_row)
             y = u32(n)
         }
+        if n >= TILED_MIN_ROWS && d.tiled_pipeline != nil {
+            pipeline, bind_group = d.tiled_pipeline, d.tiled_bind_group
+            x = u32(d.tiled_x)
+            y = u32((n + d.tiled_rows - 1) / d.tiled_rows)
+        }
         assert(x <= 65535 && y <= 65535)
-        wgpu.ComputePassEncoderSetPipeline(pass, d.pipeline)
-        wgpu.ComputePassEncoderSetBindGroup(pass, 0, d.bind_group)
+        wgpu.ComputePassEncoderSetPipeline(pass, pipeline)
+        wgpu.ComputePassEncoderSetBindGroup(pass, 0, bind_group)
         wgpu.ComputePassEncoderDispatchWorkgroups(pass, x, y, 1)
     }
 }

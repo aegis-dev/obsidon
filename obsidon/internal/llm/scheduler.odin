@@ -36,7 +36,8 @@ import "vendor:wgpu"
 
 import "../renderer"
 
-PASS_ROWS :: 64 // rows per forward pass (prompt chunks + one per generating request)
+PASS_ROWS :: 128 // rows per forward pass (prompt chunks + one per generating request); prompts read
+                 // fastest in big passes (tiled kernels: 641 tokens/s at 64 rows, 804 at 128)
 
 Status :: enum u8 {
     Invalid,   // no such request (released, or a zero handle)

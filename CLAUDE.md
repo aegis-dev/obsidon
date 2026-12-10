@@ -32,7 +32,9 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   reader), `quant.odin` (CPU dequantization, GPU weight layouts), `tokenizer.odin` (byte-level BPE, the Qwen2
   pre-tokenizer written out by hand, special tokens, ChatML), `reference.odin` (CPU f32 forward pass, the
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
-  list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches),
+  list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
+  picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding, the tiled
+  `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory) and flash-style `attention_tiled.wgsl` for 9+ rows),
   `scheduler.odin` (requests, sequence slots, continuous batching, a pass spread over frames by a GPU time
   budget calibrated with timestamp queries, GPU sampling - restricted to a decision's answer tokens when it has
   some, with their probabilities read back - token readback by map callbacks), `wgsl/` (compute kernels; `//#NAME` sections pick
@@ -48,7 +50,9 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   batching checks; `--schedule-test=examples/llm/reference_qwen3.json [--budget=MS]`: requests through the
   frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
-  accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens, speed)
+  accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
+  0 for pure latency), speed; `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
+  dispatch) - the first thing to run before touching a kernel)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 
 ## Build / verify
@@ -110,6 +114,9 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   during a frame (`read_buffer_blocking`, `gpu_forward_blocking` are for tests / tools only): `llm.frame()`
   runs after `renderer.end_frame()`, polls finished maps, and submits at most `Llm_Settings.frame_budget_ms`
   of compute work. A pass's row tables are uploaded once and must not change until its tokens are back.
+- WGSL kernels: never index a private (function) array with a loop variable in a hot loop - drivers put it in
+  scratch memory (the tiled matmul ran 2.6x slower that way); use named vec4 accumulators. Profile with the
+  bench's `--profile` before and after a kernel change.
 - Pipelines are created lazily per (shader, pass kind), so graphics settings can change at runtime
   (`apply_config` recreates targets and bind groups, only when a setting they depend on changed).
 - Bind groups: surface shaders use group 0 = frame layout (frame, draws, lights, sun shadow array,
