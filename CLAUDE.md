@@ -36,7 +36,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
   picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding, the tiled
   `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory) and flash-style `attention_tiled.wgsl` for 9+ rows),
-  `scheduler.odin` (requests, sequence slots, continuous batching, a pass spread over frames by a GPU time
+  `scheduler.odin` (requests, sequence slots with prefix reuse - each slot remembers the tokens in its KV cache,
+  a request takes the free slot holding the longest start of its prompt and reads only the rest - continuous batching, a pass spread over frames by a GPU time
   budget calibrated with timestamp queries, GPU sampling - restricted to a decision's answer tokens when it has
   some, with their probabilities read back - token readback by map callbacks), `wgsl/` (compute kernels; `//#NAME` sections pick
   variants and weight formats - never write that marker in a comment), `model.odin` (hyperparameters, weights in
@@ -52,7 +53,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
   accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
-  0 for pure latency), speed; `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
+  0 for pure latency), speed; `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
+  (same answers, fewer prompt tokens); `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
   dispatch) - the first thing to run before touching a kernel)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 

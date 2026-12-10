@@ -46,6 +46,10 @@ Settings :: struct {
     // inference - vsync slack and idle GPU time go to the model. 0: fixed.
     max_frame_budget_ms: f32,
     max_frame_slowdown:  f32,
+    // Prefix reuse (on unless this is set): a request takes the free sequence
+    // slot whose KV cache already holds the longest start of its prompt and
+    // reads only the rest.
+    no_prefix_reuse: bool,
 }
 
 DEFAULT_SETTINGS :: Settings{max_sequences = 4, context_size = 1024, frame_budget_ms = 2}

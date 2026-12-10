@@ -83,7 +83,8 @@ Stats :: struct {
     queued:           int,
     running:          int,
     generated_tokens: int, // since load
-    prompt_tokens:    int,
+    prompt_tokens:    int, // read (prefix reuse skips some)
+    reused_tokens:    int, // prompt tokens found in a slot's KV cache, not read again
     passes:           int,
     gpu_ms_frame:     f32, // measured GPU time of the last timed frame slice
     budget_ms:        f32, // the frame budget in use (adaptive or fixed)
@@ -115,6 +116,8 @@ Scheduler :: struct {
     requests:   [dynamic]Request,
     queue:      [dynamic]int, // waiting request indices, oldest first
     slot_owner: []int,        // request per sequence slot, -1 free
+    slot_cache: [][dynamic]Token, // per slot: the tokens its KV cache holds (positions 0 ..)
+    slot_used:  []int,        // per slot: the pass that last wrote it (least recently used goes first)
 
     // The pass in flight
     phase:         Phase,
@@ -163,6 +166,8 @@ scheduler_create :: proc(m: ^Model) -> (s: ^Scheduler, ok: bool) {
     s = new(Scheduler)
     s.gpu = gpu
     s.slot_owner = make([]int, m.settings.max_sequences)
+    s.slot_cache = make([][dynamic]Token, m.settings.max_sequences)
+    s.slot_used = make([]int, m.settings.max_sequences)
     for &o in s.slot_owner do o = -1
     device := renderer.get_device()
     s.tokens_staging = wgpu.DeviceCreateBuffer(device, &wgpu.BufferDescriptor{
@@ -202,6 +207,11 @@ scheduler_destroy :: proc(s: ^Scheduler) {
     delete(s.requests)
     delete(s.queue)
     delete(s.slot_owner)
+    for c in s.slot_cache {
+        delete(c)
+    }
+    delete(s.slot_cache)
+    delete(s.slot_used)
     delete(s.rows)
     delete(s.outputs)
     delete(s.output_req)
@@ -420,7 +430,7 @@ scheduler_frame :: proc(m: ^Model) {
         finish_pass(m, s)
     }
     if s.phase == .Idle {
-        admit(s)
+        admit(m, s)
         start_pass(m, s)
     }
     if s.phase == .Encoding {
@@ -487,19 +497,41 @@ adapt_budget :: proc(m: ^Model, s: ^Scheduler) {
     s.stats.frame_ms_busy = f32(s.busy_ms)
 }
 
-// Queued requests take free slots, oldest first.
+// Queued requests take free slots, oldest first: the slot whose KV cache
+// holds the longest start of the prompt (that part isn't read again), else
+// the least recently used one. The prompt's last token is always read (its
+// row gives the first output).
 @(private)
-admit :: proc(s: ^Scheduler) {
-    for slot in 0..<len(s.slot_owner) {
-        if s.slot_owner[slot] >= 0 || len(s.queue) == 0 {
-            continue
-        }
+admit :: proc(m: ^Model, s: ^Scheduler) {
+    for len(s.queue) > 0 {
         index := s.queue[0]
-        ordered_remove(&s.queue, 0)
         r := &s.requests[index]
-        r.slot = slot
+        best, best_common := -1, -1
+        for slot in 0..<len(s.slot_owner) {
+            if s.slot_owner[slot] >= 0 {
+                continue
+            }
+            common := 0
+            if !m.settings.no_prefix_reuse {
+                cache := s.slot_cache[slot][:]
+                for common < len(cache) && common < len(r.prompt) - 1 && cache[common] == r.prompt[common] {
+                    common += 1
+                }
+            }
+            if common > best_common || (common == best_common && s.slot_used[slot] < s.slot_used[best]) {
+                best, best_common = slot, common
+            }
+        }
+        if best < 0 {
+            return // no free slot
+        }
+        ordered_remove(&s.queue, 0)
+        r.slot = best
         r.status = .Running
-        s.slot_owner[slot] = index
+        r.prompt_done = best_common
+        s.slot_owner[best] = index
+        resize(&s.slot_cache[best], best_common) // later positions get overwritten
+        s.stats.reused_tokens += best_common
     }
 }
 
@@ -704,6 +736,17 @@ finish_pass :: proc(m: ^Model, s: ^Scheduler) {
         } else {
             log.error("llm: reading back sampled tokens failed")
         }
+    }
+    // What every slot's KV cache holds now (the pass wrote these rows).
+    for row in s.rows {
+        cache := &s.slot_cache[row.slot]
+        if row.pos <= len(cache) {
+            resize(cache, row.pos)
+            append(cache, row.token)
+        } else {
+            clear(cache) // lost track: no reuse from this slot
+        }
+        s.slot_used[row.slot] = s.stats.passes
     }
     // Prompt progress of every request in the pass.
     for row in s.rows {

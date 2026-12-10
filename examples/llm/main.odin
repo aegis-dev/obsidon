@@ -25,6 +25,9 @@ package llm_bench
 // answers, accept) through the scheduler and reports the accuracy per track,
 // the position bias and the speed; --decide-out=FILE.json saves every pick.
 // The first cases are cross-checked against an unrestricted greedy token.
+// --prefix-test=FILE.json runs the first 16 lettered cases one after another
+// without and with prefix reuse: picks and probabilities must agree, fewer
+// prompt tokens are read.
 // --profile times every dispatch of one pass (GPU timestamps, blocking) for
 // 1 and 64 rows and prints the time per kernel kind with its throughput.
 
@@ -53,6 +56,8 @@ Bench_Scene :: struct {
     schedule_test:  string,
     decide_test:    string,
     profile:        bool,
+    prefix_test:    string,
+    pre:            Prefix_Test,
     decide_out:     string,
     cross_checks:   int,
     dec:            Decide_Test,
@@ -73,6 +78,8 @@ main :: proc() {
     for arg in obsidon.command_line_args()[1:] {
         if strings.has_prefix(arg, "--model=") {
             scene.model_path = arg[len("--model="):]
+        } else if strings.has_prefix(arg, "--prefix-test=") {
+            scene.prefix_test = arg[len("--prefix-test="):]
         } else if arg == "--profile" {
             scene.profile = true
         } else if arg == "--check" {
@@ -518,6 +525,11 @@ bench_update :: proc(s: ^obsidon.Scene) -> ^obsidon.Scene {
             return nil // keeps running
         }
     }
+    if scene.prefix_test != "" && !scene.failed && scene.model != nil {
+        if !prefix_test_update(scene) {
+            return nil
+        }
+    }
     if scene.decide_test != "" && !scene.failed && scene.model != nil {
         if !decide_test_update(scene) {
             return nil
@@ -956,4 +968,97 @@ profile_pass :: proc(model: ^obsidon.Llm_Model) -> bool {
     }
     fmt.println("  (* GB/s: the scheduler's traffic estimate per ms, weights once per 8-row tile)")
     return true
+}
+
+// ---------------------------------------------------------------------------
+// --prefix-test: prefix reuse must not change answers
+// ---------------------------------------------------------------------------
+
+PREFIX_CASES :: 16
+
+Prefix_Test :: struct {
+    frame:    int,
+    cases:    []Choice_Case,
+    phase:    int, // 0: reuse off (reference), 1: reuse on, 2: done
+    index:    int,
+    request:  obsidon.Llm_Request,
+    picks:    [2][PREFIX_CASES]int,
+    probs:    [2][PREFIX_CASES][llm.MAX_CHOICES]f32,
+    start:    time.Time,
+    seconds:  [2]f64,
+    read:     [2]int, // prompt tokens read
+    reused:   [2]int,
+    stats0:   obsidon.Llm_Stats,
+}
+
+prefix_test_update :: proc(scene: ^Bench_Scene) -> bool {
+    t := &scene.pre
+    model := scene.model
+    t.frame += 1
+    if t.frame < 5 {
+        return false
+    }
+    if t.cases == nil {
+        data, err := os.read_entire_file(scene.prefix_test, context.allocator)
+        if err != nil || json.unmarshal(data, &t.cases) != nil || len(t.cases) < PREFIX_CASES {
+            fmt.printfln("prefix test: can't read %d cases from %s", PREFIX_CASES, scene.prefix_test)
+            scene.failed = true
+            return true
+        }
+    }
+    if t.request.model != nil {
+        st := obsidon.llm_status(t.request)
+        if st == .Queued || st == .Running {
+            return false
+        }
+        if st != .Done {
+            fmt.printfln("prefix test: case %d is %v", t.index, st)
+            scene.failed = true
+            return true
+        }
+        t.picks[t.phase][t.index] = obsidon.llm_decision(t.request)
+        copy(t.probs[t.phase][t.index][:], obsidon.llm_decision_probs(t.request))
+        obsidon.llm_release(t.request)
+        t.request = {}
+        t.index += 1
+    }
+    if t.index == PREFIX_CASES {
+        st := obsidon.llm_stats(model)
+        t.seconds[t.phase] = time.duration_seconds(time.since(t.start))
+        t.read[t.phase] = st.prompt_tokens - t.stats0.prompt_tokens
+        t.reused[t.phase] = st.reused_tokens - t.stats0.reused_tokens
+        t.phase += 1
+        t.index = 0
+    }
+    if t.phase == 2 {
+        ok := true
+        worst: f32
+        for i in 0..<PREFIX_CASES {
+            if t.picks[0][i] != t.picks[1][i] {
+                fmt.printfln("prefix test: case %d picks %d without reuse, %d with", i, t.picks[0][i], t.picks[1][i])
+                ok = false
+            }
+            for k in 0..<len(t.cases[i].answers) {
+                worst = max(worst, abs(t.probs[0][i][k] - t.probs[1][i][k]))
+            }
+        }
+        ok = ok && worst < 0.01 && t.reused[1] > 0
+        for phase in 0..<2 {
+            fmt.printfln("prefix test: reuse %s: %d prompt tokens read, %d reused, %.1f s",
+                "off" if phase == 0 else "on ", t.read[phase], t.reused[phase], t.seconds[phase])
+        }
+        fmt.printfln("prefix test: same picks, max probability difference %.5f", worst)
+        fmt.printfln("prefix test: %s", "PASS" if ok else "FAIL")
+        scene.failed = !ok
+        return true
+    }
+    if t.index == 0 {
+        model.settings.no_prefix_reuse = t.phase == 0
+        t.stats0 = obsidon.llm_stats(model)
+        t.start = time.now()
+    }
+    c := t.cases[t.index]
+    prompt := obsidon.llm_chat_prompt(model, c.system, c.user, context.temp_allocator)
+    t.request = obsidon.llm_decide(model, prompt, c.answers)
+    return false
 }
