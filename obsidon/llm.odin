@@ -121,6 +121,43 @@ llm_release :: proc(request: Llm_Request) {
     llm.release(request)
 }
 
+// ---------------------------------------------------------------------------
+// Decisions: one forward pass over the prompt, no generation loop.
+//
+//     prompt := obsidon.llm_chat_prompt(model, system,
+//         "...\nA) trade\nB) mine\nC) hunt\nAnswer with the letter only.")
+//     request := obsidon.llm_decide(model, prompt, {"A", "B", "C"})
+//     ... later frames:
+//     if obsidon.llm_status(request) == .Done {
+//         pick := obsidon.llm_decision(request)          // 0..2
+//         sure := obsidon.llm_decision_probs(request)[pick]
+//         obsidon.llm_release(request)
+//     }
+//
+// The answer is the reply's first token, restricted to the first tokens of
+// `answers` (up to LLM_MAX_CHOICES, each starting differently: short labels).
+// It costs about as much as reading the prompt and shares the passes and the
+// frame budget with chat requests. temperature 0 (default): the most likely
+// answer; above 0: drawn by probability (seeded).
+// ---------------------------------------------------------------------------
+
+LLM_MAX_CHOICES :: llm.MAX_CHOICES
+
+llm_decide :: proc(model: ^Llm_Model, prompt: string, answers: []string, params := Llm_Params{}) -> Llm_Request {
+    return llm.decide(model, prompt, answers, params)
+}
+
+// Index into the answers once the request is .Done, else -1.
+llm_decision :: proc(request: Llm_Request) -> int {
+    return llm.choice(request)
+}
+
+// The answers' probabilities (the model's softmax over just those answers)
+// once .Done, else empty. Valid until the request is released.
+llm_decision_probs :: proc(request: Llm_Request) -> []f32 {
+    return llm.choice_probs(request)
+}
+
 llm_stats :: proc(model: ^Llm_Model) -> Llm_Stats {
     return model.sched.stats if model.sched != nil else {}
 }

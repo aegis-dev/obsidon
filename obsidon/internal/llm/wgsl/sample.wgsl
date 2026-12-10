@@ -4,10 +4,15 @@
 // Gumbel noise = a sample of softmax(logit / T)) over the tokens that pass the
 // min-p cut (probability >= min_p * the best token's).
 // Samp[row] = temperature (f32 bits), min_p (f32 bits), seed, step.
+// Decisions: Choices[row * 16] = count > 0 restricts the row to the tokens
+// Choices[row * 16 + 1 ..]: argmax (or Gumbel-max at the temperature) among
+// them, and Probs[row * 16 + j] = their softmax (temperature 1).
 
 @group(0) @binding(2) var<storage, read> L: array<f32>;
 @group(0) @binding(3) var<storage, read> Samp: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> Tokens: array<u32>;
+@group(0) @binding(5) var<storage, read> Choices: array<u32>;
+@group(0) @binding(6) var<storage, read_write> Probs: array<f32>;
 
 var<workgroup> red_v: array<f32, 256>;
 var<workgroup> red_i: array<u32, 256>;
@@ -78,6 +83,37 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         workgroupBarrier();
     }
     if (li == 0u) {
-        Tokens[r] = red_i[0];
+        let cb = r * 16u;
+        let count = min(Choices[cb], 15u);
+        if (count == 0u) {
+            Tokens[r] = red_i[0];
+            return;
+        }
+        var top = -3.0e38;
+        for (var j = 0u; j < count; j++) {
+            top = max(top, L[base + Choices[cb + 1u + j]]);
+        }
+        var sum = 0.0;
+        var pick = 0u;
+        var pick_v = -3.0e38;
+        for (var j = 0u; j < count; j++) {
+            let l = L[base + Choices[cb + 1u + j]];
+            let e = exp(l - top);
+            Probs[cb + j] = e;
+            sum += e;
+            var v = l;
+            if (temperature > 0.0) {
+                let u = (f32(hash(j ^ salt) >> 8u) + 0.5) / 16777216.0;
+                v = l / temperature - log(-log(u));
+            }
+            if (v > pick_v) {
+                pick_v = v;
+                pick = j;
+            }
+        }
+        for (var j = 0u; j < count; j++) {
+            Probs[cb + j] /= sum;
+        }
+        Tokens[r] = Choices[cb + 1u + pick];
     }
 }

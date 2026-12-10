@@ -18,6 +18,11 @@ package llm_bench
 // frames keep coming: llama.cpp's greedy texts must come out exactly, same
 // seeds the same text, a cancel must stick; frame times with and without
 // inference are compared. --budget=MS sets the GPU time per frame.
+// --decide-test=FILE.json runs one-pass decisions (llm_decide) on lettered
+// cases (Space Sim Neo's tools/piloteval/export_choices.py: system, user,
+// answers, accept) through the scheduler and reports the accuracy per track,
+// the position bias and the speed; --decide-out=FILE.json saves every pick.
+// The first cases are cross-checked against an unrestricted greedy token.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -40,6 +45,9 @@ Bench_Scene :: struct {
     reference_test: string,
     gpu_test:       string,
     schedule_test:  string,
+    decide_test:    string,
+    decide_out:     string,
+    dec:            Decide_Test,
     budget_ms:      f32,
     sched:          Schedule_Test,
     model:       ^obsidon.Llm_Model,
@@ -58,6 +66,10 @@ main :: proc() {
             scene.check = true
         } else if strings.has_prefix(arg, "--schedule-test=") {
             scene.schedule_test = arg[len("--schedule-test="):]
+        } else if strings.has_prefix(arg, "--decide-test=") {
+            scene.decide_test = arg[len("--decide-test="):]
+        } else if strings.has_prefix(arg, "--decide-out=") {
+            scene.decide_out = arg[len("--decide-out="):]
         } else if strings.has_prefix(arg, "--budget=") {
             v, _ := strconv.parse_f64(arg[len("--budget="):])
             scene.budget_ms = f32(v)
@@ -474,6 +486,11 @@ bench_update :: proc(s: ^obsidon.Scene) -> ^obsidon.Scene {
             return nil // keeps running
         }
     }
+    if scene.decide_test != "" && !scene.failed && scene.model != nil {
+        if !decide_test_update(scene) {
+            return nil
+        }
+    }
     obsidon.quit_game()
     return nil
 }
@@ -613,4 +630,172 @@ bench_destroy :: proc(s: ^obsidon.Scene) {
     if scene.model != nil {
         obsidon.llm_destroy(scene.model)
     }
+}
+
+// ---------------------------------------------------------------------------
+// --decide-test: one-pass decisions
+// ---------------------------------------------------------------------------
+
+Choice_Case :: struct {
+    id:        string,
+    track:     string, // "decision" or "chat"
+    digested:  bool,
+    reverse:   bool,
+    tactical:  bool,
+    system:    string,
+    user:      string,
+    answers:   []string,
+    accept:    []int,
+}
+
+Decide_Test :: struct {
+    frame:      int,
+    started:    bool,
+    cases:      []Choice_Case,
+    requests:   [dynamic]obsidon.Llm_Request,
+    greedy:     [dynamic]obsidon.Llm_Request, // unrestricted first token of the first cases
+    prompt_tokens: int,
+    start_time: time.Time,
+}
+
+DECIDE_CROSS_CHECKS :: 12
+
+decide_test_update :: proc(scene: ^Bench_Scene) -> bool {
+    t := &scene.dec
+    model := scene.model
+    t.frame += 1
+    if t.frame < 5 {
+        return false
+    }
+    if !t.started {
+        data, err := os.read_entire_file(scene.decide_test, context.allocator)
+        if err != nil || json.unmarshal(data, &t.cases) != nil {
+            fmt.printfln("decide test: can't read %s", scene.decide_test)
+            scene.failed = true
+            return true
+        }
+        for c, i in t.cases {
+            prompt := obsidon.llm_chat_prompt(model, c.system, c.user, context.temp_allocator)
+            t.prompt_tokens += len(obsidon.llm_tokenize(model, prompt, context.temp_allocator))
+            append(&t.requests, obsidon.llm_decide(model, prompt, c.answers))
+            if i < DECIDE_CROSS_CHECKS {
+                append(&t.greedy, obsidon.llm_generate(model, prompt, {max_tokens = 1, temperature = 0}))
+            }
+        }
+        t.start_time = time.now()
+        t.started = true
+        fmt.printfln("decide test: %d decisions queued, %d prompt tokens (%.0f per case)", len(t.cases), t.prompt_tokens, f64(t.prompt_tokens) / f64(len(t.cases)))
+        return false
+    }
+    finished :: proc(r: obsidon.Llm_Request) -> bool {
+        st := obsidon.llm_status(r)
+        return st != .Queued && st != .Running
+    }
+    done := 0
+    all_done := true
+    for r in t.requests {
+        if finished(r) do done += 1
+    }
+    all_done = done == len(t.requests)
+    for r in t.greedy do all_done = all_done && finished(r)
+    if !all_done {
+        if t.frame % 300 == 0 {
+            fmt.printfln("decide test: %d / %d done, %.0f s", done, len(t.requests), time.duration_seconds(time.since(t.start_time)))
+        }
+        return false
+    }
+    seconds := time.duration_seconds(time.since(t.start_time))
+
+    ok := true
+    // Cross-check: when the unrestricted greedy token is one of the answers,
+    // the decision must be that answer; the probabilities sum to 1.
+    agree, comparable := 0, 0
+    for g, i in t.greedy {
+        first := obsidon.llm_text(g)
+        pick := obsidon.llm_decision(t.requests[i])
+        for a, k in t.cases[i].answers {
+            if first == a {
+                comparable += 1
+                if k == pick {
+                    agree += 1
+                } else {
+                    fmt.printfln("decide test: case %d: greedy token %q, decision %d", i, first, pick)
+                }
+            }
+        }
+    }
+    fmt.printfln("decide test: cross-check: %d / %d greedy first tokens that are answers agree with the decision", agree, comparable)
+    if agree != comparable || comparable == 0 {
+        ok = false
+    }
+
+    Tally :: struct { right, total: f64 }
+    tallies: map[string]Tally
+    defer delete(tallies)
+    first_picks, decisions: f64
+    prob_sum: f64
+    sure_right, sure_total: f64
+    out := strings.builder_make(context.temp_allocator)
+    strings.write_string(&out, "[\n")
+    for c, i in t.cases {
+        r := t.requests[i]
+        pick := obsidon.llm_decision(r)
+        probs := obsidon.llm_decision_probs(r)
+        if obsidon.llm_status(r) != .Done || pick < 0 || len(probs) != len(c.answers) {
+            fmt.printfln("decide test: case %d (%s) is %v", i, c.id, obsidon.llm_status(r))
+            ok = false
+            continue
+        }
+        sum: f32
+        for p in probs do sum += p
+        if abs(sum - 1) > 0.01 {
+            fmt.printfln("decide test: case %d probabilities sum to %.3f", i, sum)
+            ok = false
+        }
+        right := slice.contains(c.accept, pick)
+        key := c.track
+        if strings.has_prefix(c.track, "decision") {
+            key = fmt.tprintf("%s %s %s", c.track, "tactical" if c.tactical else "high-level", "digested" if c.digested else "raw")
+            first_picks += 1 if pick == 0 else 0
+            decisions += 1
+        }
+        tl := tallies[key]
+        tl.total += 1
+        tl.right += 1 if right else 0
+        tallies[key] = tl
+        prob_sum += f64(probs[pick])
+        if probs[pick] >= 0.8 {
+            sure_total += 1
+            sure_right += 1 if right else 0
+        }
+        fmt.sbprintf(&out, "{{\"id\": %q, \"track\": %q, \"digested\": %v, \"reverse\": %v, \"tactical\": %v, \"pick\": %d, \"right\": %v, \"probs\": [",
+            c.id, c.track, c.digested, c.reverse, c.tactical, pick, right)
+        for p, k in probs {
+            fmt.sbprintf(&out, "%s%.4f", ", " if k > 0 else "", p)
+        }
+        fmt.sbprintf(&out, "]}}%s\n", "," if i + 1 < len(t.cases) else "")
+    }
+    strings.write_string(&out, "]\n")
+    keys := make([dynamic]string, context.temp_allocator)
+    for k in tallies do append(&keys, k)
+    slice.sort(keys[:])
+    for k in keys {
+        tl := tallies[k]
+        fmt.printfln("decide test: %-32s %3.0f%% (%.0f / %.0f)", k, 100 * tl.right / tl.total, tl.right, tl.total)
+    }
+    fmt.printfln("decide test: decisions pick the first option %.0f%%; mean probability of the pick %.2f; picks at p >= 0.8: %.0f%% right (%.0f of them)",
+        100 * first_picks / max(decisions, 1), prob_sum / f64(len(t.cases)), 100 * sure_right / max(sure_total, 1), sure_total)
+    st := obsidon.llm_stats(model)
+    fmt.printfln("decide test: %d decisions in %.1f s (%.2f per s), %d prompt tokens (%.0f tokens/s), %d passes, budget %.1f ms per frame",
+        len(t.cases), seconds, f64(len(t.cases)) / seconds, t.prompt_tokens, f64(t.prompt_tokens) / seconds, st.passes, model.settings.frame_budget_ms)
+    if scene.decide_out != "" {
+        if os.write_entire_file(scene.decide_out, transmute([]u8)strings.to_string(out)) != nil {
+            fmt.printfln("decide test: can't write %s", scene.decide_out)
+        }
+    }
+    for r in t.requests do obsidon.llm_release(r)
+    for r in t.greedy do obsidon.llm_release(r)
+    fmt.printfln("decide test: %s", "PASS" if ok else "FAIL")
+    scene.failed = !ok
+    return true
 }

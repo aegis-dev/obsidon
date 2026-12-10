@@ -14,7 +14,9 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
   - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`, `llm_tokenize`,
     `llm_detokenize`, `llm_chat_prompt`; requests: `llm_generate` queues and returns at once, `llm_status`,
-    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`)
+    `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`; decisions:
+    `llm_decide` (one pass over the prompt, the answer restricted to the first tokens of up to 15 answers such
+    as "A" / "B"), `llm_decision`, `llm_decision_probs`)
   - `lighting.odin`, `camera.odin`, `transform.odin`, `math.odin`
   - 2D overlay: `sprite.odin`, `text.odin`, `font.odin`, `shapes.odin` (rects, lines, circles),
     `animation.odin`, `particle.odin`
@@ -32,7 +34,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches),
   `scheduler.odin` (requests, sequence slots, continuous batching, a pass spread over frames by a GPU time
-  budget calibrated with timestamp queries, GPU sampling, token readback by map callbacks), `wgsl/` (compute kernels; `//#NAME` sections pick
+  budget calibrated with timestamp queries, GPU sampling - restricted to a decision's answer tokens when it has
+  some, with their probabilities read back - token readback by map callbacks), `wgsl/` (compute kernels; `//#NAME` sections pick
   variants and weight formats - never write that marker in a comment), `model.odin` (hyperparameters, weights in
   one storage buffer per tensor), `llm.odin` (state, `read_buffer_blocking` for tests). Plan: the game's
   `docs/plans/Embedded LLM.md`
@@ -43,7 +46,9 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   `--reference-test=examples/llm/reference_qwen3.json`: the CPU forward pass vs llama.cpp in f32, recorded by
   `make_reference_cases.py`; `--gpu-test=examples/llm/reference_qwen3.json`: the GPU pass, the same way, plus
   batching checks; `--schedule-test=examples/llm/reference_qwen3.json [--budget=MS]`: requests through the
-  frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame)
+  frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
+  `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
+  accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens, speed)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions
 
 ## Build / verify

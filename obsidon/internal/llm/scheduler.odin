@@ -29,6 +29,7 @@ package llm
 
 import "core:log"
 import "core:math"
+import "core:slice"
 import "core:time"
 
 import "vendor:wgpu"
@@ -65,6 +66,10 @@ Request :: struct {
     output:      [dynamic]Token,
     text:        [dynamic]u8,
     slot:        int,  // sequence slot while running, else -1
+    // Decisions (decide): the allowed first tokens; the answer is one of them
+    choices:     [dynamic]Token,
+    choice:      int,  // index into choices once done, else -1
+    probs:       [MAX_CHOICES]f32,
 }
 
 Handle :: struct {
@@ -114,7 +119,8 @@ Scheduler :: struct {
     output_req:    [dynamic]int, // request per output
     next_dispatch: int,
 
-    // Token readback
+    // Token readback: PASS_ROWS u32 tokens, then CHOICE_STRIDE f32
+    // probabilities per output row
     tokens_staging: wgpu.Buffer,
     map_done:       bool,
     map_ok:         bool,
@@ -148,7 +154,7 @@ scheduler_create :: proc(m: ^Model) -> (s: ^Scheduler, ok: bool) {
     for &o in s.slot_owner do o = -1
     device := renderer.get_device()
     s.tokens_staging = wgpu.DeviceCreateBuffer(device, &wgpu.BufferDescriptor{
-        label = "llm tokens readback", size = PASS_ROWS * 4, usage = {.MapRead, .CopyDst},
+        label = "llm tokens readback", size = PASS_ROWS * 4 + PASS_ROWS * CHOICE_STRIDE * 4, usage = {.MapRead, .CopyDst},
     })
     if renderer.has_timestamps() {
         s.query_set = wgpu.DeviceCreateQuerySet(device, &wgpu.QuerySetDescriptor{label = "llm timing", type = .Timestamp, count = 2})
@@ -177,6 +183,7 @@ scheduler_destroy :: proc(s: ^Scheduler) {
         delete(r.prompt)
         delete(r.output)
         delete(r.text)
+        delete(r.choices)
     }
     delete(s.requests)
     delete(s.queue)
@@ -206,6 +213,19 @@ scheduler_destroy :: proc(s: ^Scheduler) {
 
 // Queues a request; returns at once. A zero handle when the model can't run.
 generate :: proc(m: ^Model, prompt: string, params := DEFAULT_PARAMS) -> Handle {
+    return queue_request(m, prompt, params, nil)
+}
+
+// Queues a decision: the reply's first token, restricted to the first tokens
+// of `answers` (at most MAX_CHOICES, all different, e.g. "A", "B", "C"). One
+// forward pass over the prompt, no generation loop. Temperature 0: the most
+// likely answer; above 0: an answer drawn by its probability (seeded).
+decide :: proc(m: ^Model, prompt: string, answers: []string, params := Params{}) -> Handle {
+    return queue_request(m, prompt, params, answers)
+}
+
+@(private)
+queue_request :: proc(m: ^Model, prompt: string, params: Params, answers: []string) -> Handle {
     s := m.sched
     if s == nil {
         return {}
@@ -231,10 +251,34 @@ generate :: proc(m: ^Model, prompt: string, params := DEFAULT_PARAMS) -> Handle 
     clear(&r.prompt)
     clear(&r.output)
     clear(&r.text)
+    clear(&r.choices)
+    r.choice = -1
+    r.probs = {}
     r.prompt_done = 0
     r.slot = -1
     tokenize(&m.tokenizer, prompt, &r.prompt, add_bos = m.tokenizer.add_bos)
-    if len(r.prompt) == 0 || len(r.prompt) >= s.gpu.n_ctx {
+    answers_ok := true
+    if answers != nil {
+        r.params.max_tokens = 1
+        first := make([dynamic]Token, context.temp_allocator)
+        for a in answers {
+            clear(&first)
+            tokenize(&m.tokenizer, a, &first, add_bos = false)
+            if len(first) == 0 || slice.contains(r.choices[:], first[0]) {
+                log.warnf("llm: decision answer %q is empty or starts like another one", a)
+                answers_ok = false
+                break
+            }
+            append(&r.choices, first[0])
+        }
+        if len(answers) == 0 || len(answers) > MAX_CHOICES {
+            log.warnf("llm: a decision needs 1..%d answers, got %d", MAX_CHOICES, len(answers))
+            answers_ok = false
+        }
+    }
+    if !answers_ok {
+        r.status = .Failed
+    } else if len(r.prompt) == 0 || len(r.prompt) >= s.gpu.n_ctx {
         log.warnf("llm: prompt of %d tokens doesn't fit the context (%d)", len(r.prompt), s.gpu.n_ctx)
         r.status = .Failed
     } else {
@@ -278,6 +322,22 @@ text :: proc(h: Handle) -> string {
         }
     }
     return string(r.text[:n])
+}
+
+// The decision's answer: an index into the answers, -1 until it is done.
+choice :: proc(h: Handle) -> int {
+    r := request_of(h)
+    return r.choice if r != nil && r.status == .Done else -1
+}
+
+// The answers' probabilities (the model's softmax over just those tokens);
+// empty until the decision is done. Valid until the request is released.
+choice_probs :: proc(h: Handle) -> []f32 {
+    r := request_of(h)
+    if r == nil || r.status != .Done || len(r.choices) == 0 {
+        return nil
+    }
+    return r.probs[:len(r.choices)]
 }
 
 tokens_generated :: proc(h: Handle) -> int {
@@ -387,6 +447,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
     clear(&s.outputs)
     clear(&s.output_req)
     sampling := make([dynamic]Sample_Row, context.temp_allocator)
+    choices := make([dynamic]Choice_Row, context.temp_allocator)
 
     // Generating requests first (one row each, latency), then prompt chunks.
     for pass_kind in 0..<2 {
@@ -399,7 +460,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
             if pass_kind == 0 && prompt_left == 0 {
                 pos := len(r.prompt) + len(r.output) - 1
                 append(&s.rows, Pass_Row{token = r.output[len(r.output) - 1], pos = pos, slot = slot})
-                add_output(s, r, index, len(s.rows) - 1, &sampling)
+                add_output(s, r, index, len(s.rows) - 1, &sampling, &choices)
             } else if pass_kind == 1 && prompt_left > 0 {
                 n := min(prompt_left, PASS_ROWS - len(s.rows))
                 for i in 0..<n {
@@ -407,7 +468,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
                     append(&s.rows, Pass_Row{token = r.prompt[p], pos = p, slot = slot})
                 }
                 if n == prompt_left { // the prompt's last token: sample the first reply token
-                    add_output(s, r, index, len(s.rows) - 1, &sampling)
+                    add_output(s, r, index, len(s.rows) - 1, &sampling, &choices)
                 }
             }
         }
@@ -415,13 +476,13 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
     if len(s.rows) == 0 {
         return
     }
-    gpu_pass_upload(s.gpu, s.rows[:], s.outputs[:], sampling[:])
+    gpu_pass_upload(s.gpu, s.rows[:], s.outputs[:], sampling[:], choices[:])
     s.next_dispatch = 0
     s.phase = .Encoding
 }
 
 @(private)
-add_output :: proc(s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^[dynamic]Sample_Row) {
+add_output :: proc(s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^[dynamic]Sample_Row, choices: ^[dynamic]Choice_Row) {
     append(&s.outputs, row)
     append(&s.output_req, index)
     append(sampling, Sample_Row{
@@ -430,6 +491,12 @@ add_output :: proc(s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^
         seed        = u32(r.params.seed) ~ u32(r.params.seed >> 32),
         step        = u32(len(r.output)),
     })
+    allowed: Choice_Row
+    allowed[0] = u32(len(r.choices))
+    for t, i in r.choices {
+        allowed[1 + i] = u32(t)
+    }
+    append(choices, allowed)
 }
 
 // Encodes the next dispatches of the pass that fit this frame's budget and
@@ -471,6 +538,7 @@ encode_slice :: proc(m: ^Model, s: ^Scheduler) {
     done := last == len(c.graph)
     if done && outputs > 0 {
         wgpu.CommandEncoderCopyBufferToBuffer(encoder, c.tokens, 0, s.tokens_staging, 0, u64(outputs * 4))
+        wgpu.CommandEncoderCopyBufferToBuffer(encoder, c.probs, 0, s.tokens_staging, PASS_ROWS * 4, u64(outputs * CHOICE_STRIDE * 4))
     }
     commands := wgpu.CommandEncoderFinish(encoder, nil)
     wgpu.QueueSubmit(renderer.get_queue(), {commands})
@@ -489,7 +557,7 @@ encode_slice :: proc(m: ^Model, s: ^Scheduler) {
         s.phase = .Reading
         s.map_done = false
         if outputs > 0 {
-            wgpu.BufferMapAsync(s.tokens_staging, {.Read}, 0, uint(outputs * 4), {mode = .AllowProcessEvents, callback = on_tokens_map, userdata1 = s})
+            wgpu.BufferMapAsync(s.tokens_staging, {.Read}, 0, uint(PASS_ROWS * 4 + outputs * CHOICE_STRIDE * 4), {mode = .AllowProcessEvents, callback = on_tokens_map, userdata1 = s})
         } else {
             s.map_done = true // prompt chunk without outputs: nothing to read
             s.map_ok = true
@@ -565,9 +633,11 @@ finish_pass :: proc(m: ^Model, s: ^Scheduler) {
     s.phase = .Idle
     s.stats.passes += 1
     tokens: []u32
+    probs: []f32
     if len(s.outputs) > 0 {
         if s.map_ok {
             tokens = wgpu.BufferGetConstMappedRangeSlice(s.tokens_staging, 0, uint(len(s.outputs)), u32)
+            probs = wgpu.BufferGetConstMappedRangeSlice(s.tokens_staging, PASS_ROWS * 4, uint(len(s.outputs) * CHOICE_STRIDE), f32)
         } else {
             log.error("llm: reading back sampled tokens failed")
         }
@@ -593,6 +663,12 @@ finish_pass :: proc(m: ^Model, s: ^Scheduler) {
         append(&r.output, tok)
         s.stats.generated_tokens += 1
         s.rate_count += 1
+        if len(r.choices) > 0 {
+            r.choice, _ = slice.linear_search(r.choices[:], tok)
+            copy(r.probs[:], probs[i * CHOICE_STRIDE:][:len(r.choices)])
+            r.status = .Done if r.choice >= 0 else .Failed
+            continue
+        }
         t := &m.tokenizer
         stop := tok == t.eos || tok == t.eot
         if !stop {
