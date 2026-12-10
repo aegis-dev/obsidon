@@ -52,7 +52,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   `--reference-test=examples/llm/reference_qwen3.json`: the CPU forward pass vs llama.cpp in f32, recorded by
   `make_reference_cases.py`; `--gpu-test=examples/llm/reference_qwen3.json`: the GPU pass, the same way, plus
   batching checks; `--schedule-test=examples/llm/reference_qwen3.json [--budget=MS]`: requests through the
-  frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
+  frame scheduler while frames run - exact texts (llama.cpp's, recorded on Q8_0: use that model), seeds, cancel,
+  frame times, GPU ms per frame, frames waiting for tokens;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
   accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
   0 for pure latency), speed; `--no-f16`: f32 prompt tiles (the strict tolerances: `--gpu-test` must stay within

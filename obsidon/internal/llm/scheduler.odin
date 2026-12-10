@@ -90,6 +90,8 @@ Stats :: struct {
     budget_ms:        f32, // the frame budget in use (adaptive or fixed)
     frame_ms_idle:    f32, // frame time without inference (adaptive budget's reference)
     frame_ms_busy:    f32, // frame time with inference
+    frames_encoding:  int, // frames that submitted work of a pass
+    frames_reading:   int, // frames that only waited for a pass's tokens to come back
     tokens_per_second: f32, // generated tokens, recent average
     work_bytes:       int,  // KV cache + activations on the GPU
 }
@@ -428,6 +430,8 @@ scheduler_frame :: proc(m: ^Model) {
     }
     if s.phase == .Reading && s.map_done {
         finish_pass(m, s)
+    } else if s.phase == .Reading {
+        s.stats.frames_reading += 1
     }
     if s.phase == .Idle {
         admit(m, s)
@@ -435,6 +439,7 @@ scheduler_frame :: proc(m: ^Model) {
     }
     if s.phase == .Encoding {
         encode_slice(m, s)
+        s.stats.frames_encoding += 1
     }
 
     s.stats.queued = len(s.queue)

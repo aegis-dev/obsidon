@@ -677,6 +677,7 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
     fmt.printfln("schedule test: %d tokens generated, %d prompt tokens, %d passes in %.1f s (%d frames): %.1f tokens/s; budget %.1f ms, last measured slice %.2f ms",
         st.generated_tokens, st.prompt_tokens, st.passes, seconds, len(t.inference), f64(st.generated_tokens) / seconds,
         model.settings.frame_budget_ms, st.gpu_ms_frame)
+    fmt.printfln("schedule test: frames encoding %d, waiting for tokens %d", st.frames_encoding, st.frames_reading)
     fmt.printfln("schedule test: frame ms without inference p50 %.2f p99 %.2f max %.2f; with inference p50 %.2f p99 %.2f max %.2f",
         percentile(t.baseline[:], 0.5), percentile(t.baseline[:], 0.99), percentile(t.baseline[:], 1),
         percentile(t.inference[:], 0.5), percentile(t.inference[:], 0.99), percentile(t.inference[:], 1))
