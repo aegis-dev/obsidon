@@ -50,6 +50,9 @@ Settings :: struct {
     // slot whose KV cache already holds the longest start of its prompt and
     // reads only the rest.
     no_prefix_reuse: bool,
+    // f32 math everywhere, even when the device has ShaderF16 (the prompt
+    // matmuls use f16 tiles there: faster, ~1e-3 relative rounding).
+    no_f16: bool,
 }
 
 DEFAULT_SETTINGS :: Settings{max_sequences = 4, context_size = 1024, frame_budget_ms = 2}

@@ -36,6 +36,7 @@ PRELUDE_WGSL     :: string(#load("wgsl/prelude.wgsl"))
 WEIGHTS_WGSL     :: string(#load("wgsl/weights.wgsl"))
 MATMUL_WGSL      :: string(#load("wgsl/matmul.wgsl"))
 MATMUL_TILED_WGSL :: string(#load("wgsl/matmul_tiled.wgsl"))
+MATMUL_TILED_F16_WGSL :: string(#load("wgsl/matmul_tiled_f16.wgsl"))
 EMBED_WGSL       :: string(#load("wgsl/embed.wgsl"))
 RMS_NORM_WGSL    :: string(#load("wgsl/rms_norm.wgsl"))
 ROPE_WGSL        :: string(#load("wgsl/rope.wgsl"))
@@ -183,6 +184,7 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     switch kernel {
     case "matmul":      source = MATMUL_WGSL
     case "matmul_tiled": source = MATMUL_TILED_WGSL
+    case "matmul_tiled_f16": source = MATMUL_TILED_F16_WGSL
     case "embed":       source = EMBED_WGSL
     case "rms_norm":    source = RMS_NORM_WGSL
     case "rope":        source = ROPE_WGSL
@@ -194,6 +196,9 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     case: panic("llm: unknown kernel")
     }
     b := strings.builder_make(context.temp_allocator)
+    if strings.has_suffix(kernel, "_f16") {
+        strings.write_string(&b, "enable f16;\n") // must come first in the module
+    }
     strings.write_string(&b, PRELUDE_WGSL)
     strings.write_string(&b, wgsl_section(source, ""))
     if section != "" {
@@ -278,7 +283,9 @@ add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y
     k, n := w.dims[0], w.dims[1]
     assert(k % 4 == 0)
     pipeline := get_pipeline(c, "matmul", "R8", w.type, true)
-    tiled := get_pipeline(c, "matmul_tiled", "", w.type, true)
+    // f16 tiles when the device has ShaderF16 (Llm_Settings.no_f16 forces f32).
+    tiled_kernel := "matmul_tiled_f16" if renderer.has_f16() && !c.m.settings.no_f16 else "matmul_tiled"
+    tiled := get_pipeline(c, tiled_kernel, "", w.type, true)
     chunks := max(1, (w.bytes + MATMUL_CHUNK_BYTES - 1) / MATMUL_CHUNK_BYTES)
     per_chunk := ((n + chunks - 1) / chunks + MATMUL_OUTS - 1) / MATMUL_OUTS * MATMUL_OUTS
     for first := 0; first < n; first += per_chunk {

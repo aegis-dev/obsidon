@@ -59,6 +59,7 @@ Bench_Scene :: struct {
     schedule_test:  string,
     decide_test:    string,
     profile:        bool,
+    no_f16:         bool,
     gpu_vs_cpu:     string,
     prefix_test:    string,
     pre:            Prefix_Test,
@@ -86,6 +87,8 @@ main :: proc() {
             scene.prefix_test = arg[len("--prefix-test="):]
         } else if strings.has_prefix(arg, "--gpu-vs-cpu=") {
             scene.gpu_vs_cpu = arg[len("--gpu-vs-cpu="):]
+        } else if arg == "--no-f16" {
+            scene.no_f16 = true
         } else if arg == "--profile" {
             scene.profile = true
         } else if arg == "--check" {
@@ -136,6 +139,7 @@ bench_create :: proc(s: ^obsidon.Scene) {
     if scene.budget_ms > 0 {
         settings.frame_budget_ms = scene.budget_ms
     }
+    settings.no_f16 = scene.no_f16
     if scene.max_budget_ms > 0 {
         settings.max_frame_budget_ms = scene.max_budget_ms
         settings.max_frame_slowdown = scene.slowdown if scene.slowdown > 0 else 0.1
@@ -174,11 +178,22 @@ bench_create :: proc(s: ^obsidon.Scene) {
     }
 }
 
-GPU_TOLERANCE :: 0.02 // nats; the GPU keeps keys / values in f16
-// Logits of a prompt read in one batch vs token by token: passes of 9+ rows
-// use the tiled kernels (another summation order), so float rounding differs
-// (~0.005 on logits of magnitude ~10-20); a real batching bug is far bigger.
-BATCH_TOLERANCE :: 0.02
+// Tolerances. f32 kernels (--no-f16, or no ShaderF16): exact against llama.cpp
+// in f32 up to the f16 KV cache (0.012 nats measured). With f16 prompt tiles
+// (the default where available) inputs are rounded to f16: 0.040 nats
+// measured, greedy picks and PilotEval answers unchanged.
+// Batch vs token by token: passes of 9+ rows use the tiled kernels (another
+// summation order; f16 tiles), ~0.005 (f32) / ~0.05 (f16) on logits of
+// magnitude ~10-20; a real batching bug is far bigger.
+f16_tiles :: proc(model: ^obsidon.Llm_Model) -> bool {
+    return renderer.has_f16() && !model.settings.no_f16
+}
+gpu_tolerance :: proc(model: ^obsidon.Llm_Model) -> f64 {
+    return 0.06 if f16_tiles(model) else 0.02
+}
+batch_tolerance :: proc(model: ^obsidon.Llm_Model) -> f32 {
+    return 0.1 if f16_tiles(model) else 0.02
+}
 
 // Prompt rows of one sequence, in passes of at most max_rows rows; returns
 // the logits after the last token.
@@ -258,7 +273,7 @@ gpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
             steps_total += 1
             if obsidon.Llm_Token(best) == step.id {
                 argmax_same += 1
-            } else if len(step.top) >= 2 && step.top[0][1] - step.top[1][1] < GPU_TOLERANCE {
+            } else if len(step.top) >= 2 && step.top[0][1] - step.top[1][1] < gpu_tolerance(model) {
                 near_ties += 1
             } else {
                 fmt.printfln("gpu test: step %d picks %d, llama.cpp %d", si, best, step.id)
@@ -275,7 +290,7 @@ gpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
         worst = max(worst, case_worst)
         fmt.printfln("gpu test: %d prompt tokens, %d steps, max log-prob diff %.4f: %q", len(prompt), len(cs.steps),
             case_worst, obsidon.llm_detokenize(model, ours[:], allocator = context.temp_allocator))
-        if case_worst > GPU_TOLERANCE {
+        if case_worst > gpu_tolerance(model) {
             ok_all = false
         }
     }
@@ -290,7 +305,7 @@ gpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
         }
         diff := max_abs_diff(logits, prompt_logits[0])
         fmt.printfln("gpu test: token by token vs one batch: max logit diff %.6f", diff)
-        ok_all = ok_all && diff < BATCH_TOLERANCE
+        ok_all = ok_all && diff < batch_tolerance(model)
     }
     // Two sequences in one pass: cases 2 (slot 0) and 3 (slot 1) == run alone.
     if len(cases) >= 4 {
@@ -303,11 +318,11 @@ gpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
         da := max_abs_diff(logits[:vocab], prompt_logits[2])
         db := max_abs_diff(logits[vocab:], prompt_logits[3])
         fmt.printfln("gpu test: two sequences in one pass vs alone: max logit diff %.6f / %.6f", da, db)
-        ok_all = ok_all && da < BATCH_TOLERANCE && db < BATCH_TOLERANCE
+        ok_all = ok_all && da < batch_tolerance(model) && db < batch_tolerance(model)
     }
 
-    fmt.printfln("gpu test: %s - %d / %d greedy picks same (%d near ties), max log-prob diff %.4f",
-        "PASS" if ok_all else "FAIL", argmax_same, steps_total, near_ties, worst)
+    fmt.printfln("gpu test: %s - %d / %d greedy picks same (%d near ties), max log-prob diff %.4f (%s, tolerance %.2f)",
+        "PASS" if ok_all else "FAIL", argmax_same, steps_total, near_ties, worst, "f16 tiles" if f16_tiles(model) else "f32", gpu_tolerance(model))
     fmt.printfln("gpu test: prefill %.0f tokens/s, decode %.1f ms/token (blocking, one sequence, includes readback); KV + activations %d MB",
         f64(prefill_tokens) / prefill_seconds, decode_seconds * 1000 / f64(max(decode_steps, 1)), c.gpu_bytes >> 20)
     return ok_all
@@ -1076,7 +1091,7 @@ prefix_test_update :: proc(scene: ^Bench_Scene) -> bool {
 // --gpu-vs-cpu: the GPU pass against the CPU reference on the same weights
 // ---------------------------------------------------------------------------
 
-GPU_VS_CPU_TOLERANCE :: 0.03 // nats over the CPU's top 5; the GPU keeps keys / values in f16
+// GPU vs CPU reference on the same weights: 0.03 nats with f32 tiles, 0.06 with f16 (see gpu_tolerance).
 
 gpu_vs_cpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
     data, err := os.read_entire_file(path, context.allocator)
@@ -1145,7 +1160,7 @@ gpu_vs_cpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
             }
         }
     }
-    pass := worst < GPU_VS_CPU_TOLERANCE && same == steps
-    fmt.printfln("gpu vs cpu: %s - %d / %d greedy picks same, max log-prob diff %.4f (CPU top 5)", "PASS" if pass else "FAIL", same, steps, worst)
+    pass := worst < (0.06 if f16_tiles(model) else 0.03) && same == steps
+    fmt.printfln("gpu vs cpu: %s - %d / %d greedy picks same, max log-prob diff %.4f (CPU top 5; %s)", "PASS" if pass else "FAIL", same, steps, worst, "f16 tiles" if f16_tiles(model) else "f32")
     return pass
 }

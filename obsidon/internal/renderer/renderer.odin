@@ -164,6 +164,7 @@ Renderer_State :: struct {
     queue:          wgpu.Queue,
     limits:         wgpu.Limits, // what the device was created with (adapter limits)
     has_timestamps: bool,        // TimestampQuery enabled
+    has_f16:        bool,        // ShaderF16 enabled (f16 in WGSL: internal/llm kernels)
     surface_config: wgpu.SurfaceConfiguration,
     surface_srgb:   bool,
     window:         glfw.WindowHandle,
@@ -297,6 +298,7 @@ get_device   :: proc() -> wgpu.Device { return state.device }
 get_queue    :: proc() -> wgpu.Queue { return state.queue }
 get_limits   :: proc() -> wgpu.Limits { return state.limits }
 has_timestamps :: proc() -> bool { return state.has_timestamps }
+has_f16        :: proc() -> bool { return state.has_f16 }
 
 get_state_ptr :: proc() -> rawptr { return state }
 set_state_ptr :: proc(p: rawptr) { state = (^Renderer_State)(p) }
@@ -364,13 +366,18 @@ init :: proc(window: glfw.WindowHandle, window_width: u32, window_height: u32, c
             wanted = limits
             state.limits = limits
         }
-        // GPU timing for compute work budgets (internal/llm), when available.
-        features: [1]wgpu.FeatureName
+        // GPU timing for compute work budgets and f16 math (internal/llm), when available.
+        features: [2]wgpu.FeatureName
         feature_count := 0
         if wgpu.AdapterHasFeature(state.adapter, .TimestampQuery) {
             features[feature_count] = .TimestampQuery
             feature_count += 1
             state.has_timestamps = true
+        }
+        if wgpu.AdapterHasFeature(state.adapter, .ShaderF16) {
+            features[feature_count] = .ShaderF16
+            feature_count += 1
+            state.has_f16 = true
         }
         wgpu.AdapterRequestDevice(
             state.adapter,

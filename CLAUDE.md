@@ -36,7 +36,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
   picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding, the tiled
-  `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory) and flash-style `attention_tiled.wgsl` for 9+ rows),
+  `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
+  math when the device has ShaderF16 - kernels named `*_f16` get `enable f16;` first; `Llm_Settings.no_f16`) and flash-style `attention_tiled.wgsl` for 9+ rows),
   `scheduler.odin` (requests, sequence slots with prefix reuse - each slot remembers the tokens in its KV cache,
   a request takes the free slot holding the longest start of its prompt and reads only the rest - continuous batching, a pass spread over frames by a GPU time
   budget calibrated with timestamp queries, GPU sampling - restricted to a decision's answer tokens when it has
@@ -54,7 +55,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   frame scheduler while frames run - exact texts, seeds, cancel, frame times and GPU ms per frame;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
   accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
-  0 for pure latency), speed; `--gpu-vs-cpu=examples/llm/reference_qwen3.json`: the GPU pass against the CPU
+  0 for pure latency), speed; `--no-f16`: f32 prompt tiles (the strict tolerances: `--gpu-test` must stay within
+  0.02 nats of llama.cpp in f32; with f16 tiles 0.06); `--gpu-vs-cpu=examples/llm/reference_qwen3.json`: the GPU pass against the CPU
   reference on the loaded model's own weights (any format: checks the GPU decoders); `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
   (same answers, fewer prompt tokens); `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
   dispatch) - the first thing to run before touching a kernel)
@@ -114,7 +116,8 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   The LDR targets hold gamma-encoded values; the overlay blends in gamma space.
 - **Immediate mode**: draws, point/spot lights and overlay sprites are resubmitted every frame and the renderer
   keeps raw pointers to meshes/materials/textures until `end_frame` — never pass pointers to temporaries.
-- The device is created with the adapter's limits (`renderer.get_limits`) and TimestampQuery when available:
+- The device is created with the adapter's limits (`renderer.get_limits`), TimestampQuery and ShaderF16 when
+  available (`renderer.has_timestamps` / `has_f16`):
   model tensors are bound whole as storage buffers (hundreds of MB). Inference must never wait on the GPU
   during a frame (`read_buffer_blocking`, `gpu_forward_blocking` are for tests / tools only): `llm.frame()`
   runs after `renderer.end_frame()`, polls finished maps, and submits at most `Llm_Settings.frame_budget_ms`
