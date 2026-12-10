@@ -59,6 +59,8 @@ Bench_Scene :: struct {
     schedule_test:  string,
     decide_test:    string,
     profile:        bool,
+    shader_check:   string,
+    dot4_bench:     bool,
     no_f16:         bool,
     gpu_vs_cpu:     string,
     prefix_test:    string,
@@ -89,6 +91,10 @@ main :: proc() {
             scene.gpu_vs_cpu = arg[len("--gpu-vs-cpu="):]
         } else if arg == "--no-f16" {
             scene.no_f16 = true
+        } else if strings.has_prefix(arg, "--shader-check=") {
+            scene.shader_check = arg[len("--shader-check="):]
+        } else if arg == "--dot4-bench" {
+            scene.dot4_bench = true
         } else if arg == "--profile" {
             scene.profile = true
         } else if arg == "--check" {
@@ -172,6 +178,21 @@ bench_create :: proc(s: ^obsidon.Scene) {
     }
     if scene.gpu_vs_cpu != "" && !gpu_vs_cpu_test(model, scene.gpu_vs_cpu) {
         scene.failed = true
+    }
+    if scene.shader_check != "" {
+        // Compiles a WGSL compute shader (entry "main") and builds its pipeline:
+        // does this device / compiler accept a language feature? Errors are reported.
+        source, err := os.read_entire_file(scene.shader_check, context.allocator)
+        if err == nil {
+            module := renderer.create_module(string(source), "shader check")
+            pipeline := wgpu.DeviceCreateComputePipeline(renderer.get_device(), &wgpu.ComputePipelineDescriptor{
+                label = "shader check", compute = {module = module, entryPoint = "main"},
+            })
+            fmt.printfln("shader check: %s compiled (pipeline %v)", scene.shader_check, pipeline != nil)
+        }
+    }
+    if scene.dot4_bench {
+        dot4_bench()
     }
     if scene.profile && !profile_pass(model) {
         scene.failed = true
@@ -1164,4 +1185,109 @@ gpu_vs_cpu_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
     pass := worst < (0.06 if f16_tiles(model) else 0.03) && same == steps
     fmt.printfln("gpu vs cpu: %s - %d / %d greedy picks same, max log-prob diff %.4f (CPU top 5; %s)", "PASS" if pass else "FAIL", same, steps, worst, "f16 tiles" if f16_tiles(model) else "f32")
     return pass
+}
+
+// ---------------------------------------------------------------------------
+// --dot4-bench: packed int8 dot products (dot4I8Packed) vs f32 FMAs, same
+// number of multiply-adds; tells whether the driver has a native instruction.
+// ---------------------------------------------------------------------------
+
+DOT4_I8_WGSL :: `
+@group(0) @binding(0) var<storage, read_write> Out: array<i32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var a0 = id.x; var a1 = id.x * 3u; var a2 = id.x * 5u; var a3 = id.x * 7u;
+    let b = 0x01020304u ^ id.x;
+    var s0 = 0; var s1 = 0; var s2 = 0; var s3 = 0;
+    for (var i = 0u; i < 1024u; i++) {
+        s0 += dot4I8Packed(a0, b); s1 += dot4I8Packed(a1, b);
+        s2 += dot4I8Packed(a2, b); s3 += dot4I8Packed(a3, b);
+        a0 += 0x01010101u; a1 += 0x01010101u; a2 += 0x01010101u; a3 += 0x01010101u;
+    }
+    Out[id.x] = s0 + s1 + s2 + s3;
+}`
+
+DOT4_F32_WGSL :: `
+@group(0) @binding(0) var<storage, read_write> Out: array<i32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var a0 = vec4<f32>(f32(id.x)); var a1 = a0 * 3.0; var a2 = a0 * 5.0; var a3 = a0 * 7.0;
+    let b = vec4<f32>(1.0, 2.0, 3.0, 4.0);
+    var s0 = vec4<f32>(0.0); var s1 = s0; var s2 = s0; var s3 = s0;
+    for (var i = 0u; i < 1024u; i++) {
+        s0 = fma(a0, b, s0); s1 = fma(a1, b, s1); s2 = fma(a2, b, s2); s3 = fma(a3, b, s3);
+        a0 += vec4<f32>(1.0); a1 += vec4<f32>(1.0); a2 += vec4<f32>(1.0); a3 += vec4<f32>(1.0);
+    }
+    Out[id.x] = i32(dot(s0 + s1 + s2 + s3, vec4<f32>(1.0)));
+}`
+
+DOT4_F16_WGSL :: `enable f16;
+@group(0) @binding(0) var<storage, read_write> Out: array<i32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var a0 = vec4<f16>(f16(id.x & 7u)); var a1 = a0 * 0.5h; var a2 = a0 * 0.25h; var a3 = a0 * 0.125h;
+    let b = vec4<f16>(0.001h, 0.002h, 0.003h, 0.004h);
+    var s0 = vec4<f16>(0.0h); var s1 = s0; var s2 = s0; var s3 = s0;
+    for (var i = 0u; i < 1024u; i++) {
+        s0 = fma(a0, b, s0); s1 = fma(a1, b, s1); s2 = fma(a2, b, s2); s3 = fma(a3, b, s3);
+        a0 += vec4<f16>(0.001h); a1 += vec4<f16>(0.001h); a2 += vec4<f16>(0.001h); a3 += vec4<f16>(0.001h);
+    }
+    Out[id.x] = i32(dot(vec4<f32>(s0 + s1 + s2 + s3), vec4<f32>(1.0)));
+}`
+
+dot4_bench :: proc() {
+    device := renderer.get_device()
+    queue := renderer.get_queue()
+    threads :: 256 * 4096
+    out := wgpu.DeviceCreateBuffer(device, &wgpu.BufferDescriptor{label = "dot4 out", size = threads * 4, usage = {.Storage}})
+    defer { wgpu.BufferDestroy(out); wgpu.BufferRelease(out) }
+    queries := wgpu.DeviceCreateQuerySet(device, &wgpu.QuerySetDescriptor{type = .Timestamp, count = 2})
+    defer wgpu.QuerySetRelease(queries)
+    resolve := wgpu.DeviceCreateBuffer(device, &wgpu.BufferDescriptor{size = 16, usage = {.QueryResolve, .CopySrc}})
+    defer { wgpu.BufferDestroy(resolve); wgpu.BufferRelease(resolve) }
+    period := f64(wgpu.QueueGetTimestampPeriod(queue))
+    names := [3]string{"dot4I8Packed", "f32 fma     ", "f16 fma     "}
+    for src, k in ([]string{DOT4_I8_WGSL, DOT4_F32_WGSL, DOT4_F16_WGSL}) {
+        if k == 2 && !renderer.has_f16() {
+            continue
+        }
+        module := renderer.create_module(src, "dot4 bench")
+        pipeline := wgpu.DeviceCreateComputePipeline(device, &wgpu.ComputePipelineDescriptor{compute = {module = module, entryPoint = "main"}})
+        layout := wgpu.ComputePipelineGetBindGroupLayout(pipeline, 0)
+        entry := wgpu.BindGroupEntry{binding = 0, buffer = out, size = wgpu.WHOLE_SIZE}
+        group := wgpu.DeviceCreateBindGroup(device, &wgpu.BindGroupDescriptor{layout = layout, entryCount = 1, entries = &entry})
+        best := f64(1e30)
+        for rep in 0..<4 {
+            encoder := wgpu.DeviceCreateCommandEncoder(device, nil)
+            writes := wgpu.PassTimestampWrites{querySet = queries, beginningOfPassWriteIndex = 0, endOfPassWriteIndex = 1}
+            pass := wgpu.CommandEncoderBeginComputePass(encoder, &wgpu.ComputePassDescriptor{timestampWrites = &writes})
+            wgpu.ComputePassEncoderSetPipeline(pass, pipeline)
+            wgpu.ComputePassEncoderSetBindGroup(pass, 0, group)
+            wgpu.ComputePassEncoderDispatchWorkgroups(pass, threads / 256, 1, 1)
+            wgpu.ComputePassEncoderEnd(pass)
+            wgpu.ComputePassEncoderRelease(pass)
+            commands := wgpu.CommandEncoderFinish(encoder, nil)
+            wgpu.QueueSubmit(queue, {commands})
+            wgpu.CommandBufferRelease(commands)
+            wgpu.CommandEncoderRelease(encoder)
+            wait_gpu()
+            encoder = wgpu.DeviceCreateCommandEncoder(device, nil)
+            wgpu.CommandEncoderResolveQuerySet(encoder, queries, 0, 2, resolve, 0)
+            commands = wgpu.CommandEncoderFinish(encoder, nil)
+            wgpu.QueueSubmit(queue, {commands})
+            wgpu.CommandBufferRelease(commands)
+            wgpu.CommandEncoderRelease(encoder)
+            ticks: [2]u64
+            llm.read_buffer_blocking(resolve, 0, ([^]u8)(&ticks)[:16])
+            if rep > 0 {
+                best = min(best, f64(ticks[1] - ticks[0]) * period / 1e6)
+            }
+        }
+        macs := f64(threads) * 1024 * 16
+        fmt.printfln("dot4 bench: %s %.2f ms, %.0f G multiply-adds/s", names[k], best, macs / (best * 1e6))
+        wgpu.BindGroupRelease(group)
+        wgpu.BindGroupLayoutRelease(layout)
+        wgpu.ComputePipelineRelease(pipeline)
+        wgpu.ShaderModuleRelease(module)
+    }
 }
