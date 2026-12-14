@@ -44,7 +44,7 @@ text_draw :: proc(font: ^Font, text: string, position: Vec2, scale: f32, color: 
 
             sprite_draw_colored(&glyph.sprite, draw_position, VEC2_ZERO, 0.0, false, scale, color)
 
-            glyph_position.x += f64((glyph.advance + 1) * scale) // +1 for letter spacing
+            glyph_position.x += f64((glyph.advance + font.letter_spacing) * scale)
         }
     }
 }
@@ -65,7 +65,7 @@ text_width :: proc(font: ^Font, text: string, scale: f32) -> f32 {
         if char == ' ' {
             width += glyph.advance * scale
         } else {
-            width += (glyph.advance + 1) * scale // +1 for letter spacing
+            width += (glyph.advance + font.letter_spacing) * scale
         }
     }
     return width

@@ -185,7 +185,12 @@ consume_resize :: proc() -> bool {
 }
 
 // Locked: the cursor is hidden and captured (mouse look). Unlocked: normal OS cursor.
+// Calling it with the current state does nothing, so it is safe to call every
+// frame (re-applying it would reset the motion tracking: no mouse delta).
 set_cursor_locked :: proc(locked: bool) {
+    if instance.cursor_locked == locked {
+        return
+    }
     instance.cursor_locked = locked
     glfw.SetInputMode(instance.window, glfw.CURSOR, glfw.CURSOR_DISABLED if locked else glfw.CURSOR_NORMAL)
     instance.has_last_mouse = false

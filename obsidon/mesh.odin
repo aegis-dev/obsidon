@@ -39,6 +39,13 @@ mesh_destroy :: proc(mesh: ^Mesh) {
     renderer.mesh_destroy(mesh)
 }
 
+// Replace the vertices of a mesh (same count, indices kept): CPU animation,
+// deforming terrain. The renderer reads the buffer at end_frame, so a mesh
+// shows only its last update of the frame.
+mesh_update :: proc(mesh: ^Mesh, vertices: []Vertex) {
+    renderer.mesh_update(mesh, vertices)
+}
+
 // Queue a mesh for rendering this frame (call from on_draw).
 // `tint` multiplies the colour in shaders that use shader.tint() (all built-in ones do).
 draw_mesh :: proc(mesh: ^Mesh, material: ^Material, transform: Transform, tint := WHITE) {

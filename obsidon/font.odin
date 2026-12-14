@@ -36,9 +36,14 @@ Font :: struct {
     ascent: f32,
     descent: f32,
     line_gap: f32,
+    // Extra space between letters, in font pixels (before text_draw's scale).
+    letter_spacing: f32,
 }
 
-font_load :: proc(ttf_data: []u8, font_size: f32) -> Font {
+// pixel_font: for bitmap style fonts, glyph coverage is snapped to fully on or
+// off (no antialiased edges), so the letters stay crisp at any whole-number
+// size. letter_spacing defaults to 1 pixel.
+font_load :: proc(ttf_data: []u8, font_size: f32, pixel_font := false, letter_spacing: f32 = 1) -> Font {
     font_info := truetype.fontinfo{}
 
        // Initialize font info
@@ -56,10 +61,11 @@ font_load :: proc(ttf_data: []u8, font_size: f32) -> Font {
         ascent = f32(ascent) * scale,
         descent = f32(descent) * scale,
         line_gap = f32(line_gap) * scale,
+        letter_spacing = letter_spacing,
     }
 
     for char in rune(32)..<rune(127) {
-        font.glyphs[char] = render_glyph(&font_info, char, scale)
+        font.glyphs[char] = render_glyph(&font_info, char, scale, pixel_font)
     }
 
     return font
@@ -78,7 +84,7 @@ glyph_destroy :: proc(glyph: ^Glyph) {
 }
 
 @(private)
-render_glyph :: proc(font: ^truetype.fontinfo, char: rune, scale: f32) -> Glyph {
+render_glyph :: proc(font: ^truetype.fontinfo, char: rune, scale: f32, pixel_font := false) -> Glyph {
     width, height, xoff, yoff: i32
     bitmap_ptr := truetype.GetCodepointBitmap(font, 0, scale, char, &width, &height, &xoff, &yoff)
    
@@ -106,6 +112,9 @@ render_glyph :: proc(font: ^truetype.fontinfo, char: rune, scale: f32) -> Glyph 
 
     for i in 0..<(width * height) {
         gray_value := bitmap_ptr[i]
+        if pixel_font {
+            gray_value = 255 if gray_value >= 128 else 0
+        }
         rgba_data[i * 4 + 0] = 255        // R
         rgba_data[i * 4 + 1] = 255        // G
         rgba_data[i * 4 + 2] = 255        // B

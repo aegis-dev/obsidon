@@ -81,6 +81,24 @@ mesh_create :: proc(vertices: []Vertex, indices: []u32) -> Mesh {
     return mesh
 }
 
+// Overwrite the vertices of a mesh (same count; the index buffer is kept) and
+// refit its bounds. Tangents are uploaded as given.
+mesh_update :: proc(mesh: ^Mesh, vertices: []Vertex) {
+    if mesh.vertex_buffer == nil || len(vertices) != int(mesh.vertex_count) {
+        log.panicf("mesh_update: %d vertices for a mesh of %d", len(vertices), mesh.vertex_count)
+    }
+    wgpu.QueueWriteBuffer(state.queue, mesh.vertex_buffer, 0, raw_data(vertices), uint(size_of(Vertex) * len(vertices)))
+    lo := vertices[0].position
+    hi := lo
+    for v in vertices {
+        lo = {min(lo.x, v.position.x), min(lo.y, v.position.y), min(lo.z, v.position.z)}
+        hi = {max(hi.x, v.position.x), max(hi.y, v.position.y), max(hi.z, v.position.z)}
+    }
+    mesh.bounds_center = (lo + hi) * 0.5
+    d := (hi - lo) * 0.5
+    mesh.bounds_radius = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+}
+
 @(private)
 slice_clone_temp :: proc(v: []Vertex) -> []Vertex {
     out := make([]Vertex, len(v), context.temp_allocator)

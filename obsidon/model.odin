@@ -38,12 +38,22 @@ Model :: struct {
     // Axis aligned bounds of the whole model in model space.
     bounds_min: Vec3,
     bounds_max: Vec3,
+    // Animation data (model_animation.odin): every glTF node, parents before
+    // children in node_order, skins, clips and the bind pose of skinned meshes
+    // (parallel to meshes; empty for meshes without joints).
+    nodes:      [dynamic]Model_Node,
+    node_order: [dynamic]int,
+    skins:      [dynamic]Model_Skin,
+    animations: [dynamic]Model_Animation,
+    mesh_skins: [dynamic]Mesh_Skin_Data,
 }
 
 Model_Part :: struct {
     mesh:     int, // index into Model.meshes
     material: int, // index into Model.materials
-    local:    Mat4,
+    local:    Mat4, // node hierarchy baked in the rest pose
+    node:     int, // glTF node the part hangs from (animated by Model_Instance)
+    skin:     int, // index into Model.skins, -1 when not skinned
 }
 
 // Load a glTF 2.0 model from memory: a .glb, or a .gltf whose buffers and
@@ -116,6 +126,32 @@ model_destroy :: proc(model: ^Model) {
     for &t in model.textures {
         texture_destroy(&t)
     }
+    for &n in model.nodes {
+        delete(n.name)
+    }
+    for &s in model.skins {
+        delete(s.joints)
+        delete(s.inverse_bind)
+    }
+    for &a in model.animations {
+        for &ch in a.channels {
+            delete(ch.times)
+            delete(ch.values)
+        }
+        delete(a.channels)
+        delete(a.name)
+    }
+    for &d in model.mesh_skins {
+        delete(d.vertices)
+        delete(d.indices)
+        delete(d.joints)
+        delete(d.weights)
+    }
+    delete(model.nodes)
+    delete(model.node_order)
+    delete(model.skins)
+    delete(model.animations)
+    delete(model.mesh_skins)
     delete(model.parts)
     delete(model.meshes)
     delete(model.materials)
@@ -175,12 +211,20 @@ build_model :: proc(gltf: ^cgltf.data, dir: string, shader: Shader) -> (model: M
                     local[row, col] = f64(local32[row, col])
                 }
             }
+            skin := -1
+            if node.skin != nil {
+                skin = int((uintptr(node.skin) - uintptr(&b.gltf.skins[0])) / size_of(cgltf.skin))
+            }
             for &prim in node.mesh.primitives {
                 mesh, ok := primitive_mesh(b, &prim, local)
                 if !ok {
                     continue
                 }
-                append(&b.model.parts, Model_Part{mesh = mesh, material = material_index(b, prim.material), local = local})
+                part_skin := skin if len(b.model.mesh_skins[mesh].joints) > 0 else -1
+                append(&b.model.parts, Model_Part{
+                    mesh = mesh, material = material_index(b, prim.material), local = local,
+                    node = node_index(b.gltf, node), skin = part_skin,
+                })
             }
         }
         for child in node.children {
@@ -198,6 +242,8 @@ build_model :: proc(gltf: ^cgltf.data, dir: string, shader: Shader) -> (model: M
             }
         }
     }
+
+    load_animation_data(gltf, &model)
 
     if len(model.parts) == 0 {
         log.error("model_load_gltf: the file contains no triangle meshes")
@@ -218,7 +264,7 @@ primitive_mesh :: proc(b: ^Builder, prim: ^cgltf.primitive, local: Mat4) -> (int
         return -1, false
     }
 
-    positions, normals, uvs, colors, tangents: ^cgltf.accessor
+    positions, normals, uvs, colors, tangents, joints, weights: ^cgltf.accessor
     for attr in prim.attributes {
         switch attr.type {
         case .position: positions = attr.data
@@ -226,7 +272,9 @@ primitive_mesh :: proc(b: ^Builder, prim: ^cgltf.primitive, local: Mat4) -> (int
         case .tangent: tangents = attr.data
         case .texcoord: if attr.index == 0 { uvs = attr.data }
         case .color: if attr.index == 0 { colors = attr.data }
-        case .invalid, .joints, .weights, .custom:
+        case .joints: if attr.index == 0 { joints = attr.data }
+        case .weights: if attr.index == 0 { weights = attr.data }
+        case .invalid, .custom:
         }
     }
     if positions == nil {
@@ -248,6 +296,19 @@ primitive_mesh :: proc(b: ^Builder, prim: ^cgltf.primitive, local: Mat4) -> (int
         }
     }
 
+    skin_joints: [][4]u16
+    skin_weights: [][4]f32
+    if joints != nil && weights != nil {
+        skin_joints = make([][4]u16, count, context.temp_allocator)
+        skin_weights = make([][4]f32, count, context.temp_allocator)
+        for i in 0..<count {
+            j: [4]c.uint
+            _ = cgltf.accessor_read_uint(joints, uint(i), &j[0], 4)
+            skin_joints[i] = {u16(j[0]), u16(j[1]), u16(j[2]), u16(j[3])}
+            _ = cgltf.accessor_read_float(weights, uint(i), &skin_weights[i][0], 4)
+        }
+    }
+
     indices: []u32
     if prim.indices != nil {
         indices = make([]u32, prim.indices.count, context.temp_allocator)
@@ -259,6 +320,8 @@ primitive_mesh :: proc(b: ^Builder, prim: ^cgltf.primitive, local: Mat4) -> (int
     if normals == nil {
         // Flat normals: one vertex per triangle corner.
         flat := make([dynamic]Vertex, context.temp_allocator)
+        flat_joints := make([dynamic][4]u16, context.temp_allocator)
+        flat_weights := make([dynamic][4]f32, context.temp_allocator)
         n := len(indices) if len(indices) > 0 else count
         for t := 0; t + 2 < n; t += 3 {
             idx := [3]int{t, t + 1, t + 2}
@@ -273,11 +336,40 @@ primitive_mesh :: proc(b: ^Builder, prim: ^cgltf.primitive, local: Mat4) -> (int
             if l > 0 { nn /= l }
             a.normal, bb.normal, cc.normal = nn, nn, nn
             append(&flat, a, bb, cc)
+            if skin_joints != nil {
+                for k in idx {
+                    append(&flat_joints, skin_joints[k])
+                    append(&flat_weights, skin_weights[k])
+                }
+            }
         }
         vertices = flat[:]
         indices = nil
+        if skin_joints != nil {
+            skin_joints = flat_joints[:]
+            skin_weights = flat_weights[:]
+        }
     }
 
+    skin_data: Mesh_Skin_Data
+    if skin_joints != nil {
+        // Keep the bind pose (with tangents) for CPU skinning.
+        skin_data.vertices = make([]Vertex, len(vertices))
+        copy(skin_data.vertices, vertices)
+        renderer.compute_tangents(skin_data.vertices, indices)
+        if tangents != nil {
+            for v, i in vertices {
+                skin_data.vertices[i].tangent = v.tangent
+            }
+        }
+        skin_data.indices = make([]u32, len(indices))
+        copy(skin_data.indices, indices)
+        skin_data.joints = make([][4]u16, len(skin_joints))
+        copy(skin_data.joints, skin_joints)
+        skin_data.weights = make([][4]f32, len(skin_weights))
+        copy(skin_data.weights, skin_weights)
+    }
+    append(&b.model.mesh_skins, skin_data)
     append(&b.model.meshes, mesh_create(vertices, indices))
     index := len(b.model.meshes) - 1
     b.meshes[prim] = index
@@ -424,5 +516,103 @@ try_set_texture :: proc(b: ^Builder, m: ^Material, name: string, texture: int) {
     }
     if index, ok := renderer.material_find_texture(m, name); ok {
         renderer.material_set_texture(m, index, &b.model.textures[texture])
+    }
+}
+
+@(private = "file")
+node_index :: proc(gltf: ^cgltf.data, node: ^cgltf.node) -> int {
+    if node == nil {
+        return -1
+    }
+    return int((uintptr(node) - uintptr(&gltf.nodes[0])) / size_of(cgltf.node))
+}
+
+// Nodes (local rest transforms, parents), skins and animation clips.
+@(private = "file")
+load_animation_data :: proc(gltf: ^cgltf.data, model: ^Model) {
+    reserve(&model.nodes, len(gltf.nodes))
+    for &gn in gltf.nodes {
+        n := Model_Node{
+            name = strings.clone(string(gn.name) if gn.name != nil else ""),
+            parent = node_index(gltf, gn.parent),
+            rotation = 1,
+            scale = {1, 1, 1},
+        }
+        if gn.has_matrix {
+            n.has_matrix = true
+            n.matrix_ = transmute(matrix[4, 4]f32)gn.matrix_
+        }
+        if gn.has_translation { n.translation = gn.translation }
+        if gn.has_rotation { n.rotation = quaternion(w = gn.rotation[3], x = gn.rotation[0], y = gn.rotation[1], z = gn.rotation[2]) }
+        if gn.has_scale { n.scale = gn.scale }
+        append(&model.nodes, n)
+    }
+    // Parents before children.
+    visit :: proc(gltf: ^cgltf.data, model: ^Model, node: ^cgltf.node) {
+        append(&model.node_order, node_index(gltf, node))
+        for child in node.children {
+            visit(gltf, model, child)
+        }
+    }
+    for &gn in gltf.nodes {
+        if gn.parent == nil {
+            visit(gltf, model, &gn)
+        }
+    }
+
+    for &gs in gltf.skins {
+        skin := Model_Skin{
+            joints = make([]int, len(gs.joints)),
+            inverse_bind = make([]matrix[4, 4]f32, len(gs.joints)),
+        }
+        for j, i in gs.joints {
+            skin.joints[i] = node_index(gltf, j)
+            skin.inverse_bind[i] = 1
+            if gs.inverse_bind_matrices != nil {
+                m: [16]f32
+                _ = cgltf.accessor_read_float(gs.inverse_bind_matrices, uint(i), &m[0], 16)
+                skin.inverse_bind[i] = transmute(matrix[4, 4]f32)m
+            }
+        }
+        append(&model.skins, skin)
+    }
+
+    for &ga in gltf.animations {
+        anim := Model_Animation{name = strings.clone(string(ga.name) if ga.name != nil else "")}
+        channels := make([dynamic]Animation_Channel)
+        for &gc in ga.channels {
+            if gc.target_node == nil || gc.sampler == nil || gc.sampler.input == nil || gc.sampler.output == nil {
+                continue
+            }
+            path: Animation_Path
+            width: int
+            #partial switch gc.target_path {
+            case .translation: path, width = .Translation, 3
+            case .rotation: path, width = .Rotation, 4
+            case .scale: path, width = .Scale, 3
+            case: continue // morph target weights are not supported
+            }
+            smp := gc.sampler
+            keys := int(smp.input.count)
+            ch := Animation_Channel{
+                node = node_index(gltf, gc.target_node),
+                path = path,
+                step = smp.interpolation == .step,
+                times = make([]f32, keys),
+                values = make([]f32, keys * width),
+            }
+            for k in 0..<keys {
+                _ = cgltf.accessor_read_float(smp.input, uint(k), &ch.times[k], 1)
+                // Cubic spline keys are (in tangent, value, out tangent): take the value.
+                src := k * 3 + 1 if smp.interpolation == .cubic_spline else k
+                _ = cgltf.accessor_read_float(smp.output, uint(src), &ch.values[k * width], uint(width))
+            }
+            if keys > 0 {
+                anim.duration = max(anim.duration, ch.times[keys - 1])
+            }
+            append(&channels, ch)
+        }
+        anim.channels = channels[:]
+        append(&model.animations, anim)
     }
 }
