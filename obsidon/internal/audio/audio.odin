@@ -28,11 +28,16 @@ import "vendor:miniaudio"
 //
 // Each channel has its own low pass, so a muffled voice still follows its
 // channel's volume.
+//
+// Effects comes first so it is the zero value: a game's sound table that
+// leaves the channel out plays on Effects, the same as sound_play's default.
+// (Master used to be first, and such a table silently played everything on
+// Master, past the Effects slider.)
 Channel :: enum u8 {
-    Master,  // everything (a voice played here skips the other channels)
-    Music,
     Effects, // the default: what happens in the game, ambience, the interface
+    Music,
     Voice,   // speech
+    Master,  // everything (a voice played here skips the other channels)
 }
 
 Channel_Nodes :: struct {
@@ -74,28 +79,48 @@ init :: proc() {
     instance.ok = true
     instance.muffle_cutoff = MUFFLE_CUTOFF
 
-    e := &instance.engine
-    for &c, channel in instance.channels {
-        // Master feeds the endpoint (no parent group), the others feed Master.
-        master := &instance.channels[.Master]
-        parent := &master.group if channel != .Master && master.ok else nil
-        if r := miniaudio.sound_group_init(e, {.NO_SPATIALIZATION}, parent, &c.group); r != .SUCCESS {
-            log.errorf("audio: no %v channel (sound_group_init: %v), its voices go straight out", channel, r)
-            continue
+    // Master first: it feeds the endpoint (no parent group), the others feed it.
+    master := &instance.channels[.Master]
+    channel_init(.Master, nil)
+    for channel in Channel {
+        if channel != .Master {
+            channel_init(channel, &master.group if master.ok else nil)
         }
-        c.ok = true
-        cfg := miniaudio.lpf_node_config_init(miniaudio.engine_get_channels(e), miniaudio.engine_get_sample_rate(e), MUFFLE_CUTOFF, 2)
-        if r := miniaudio.lpf_node_init(miniaudio.engine_get_node_graph(e), &cfg, nil, &c.muffle); r != .SUCCESS {
-            log.errorf("audio: no muffling on the %v channel (lpf_node_init: %v)", channel, r)
-            continue
-        }
-        if r := miniaudio.node_attach_output_bus(cast(^miniaudio.node)&c.muffle, 0, cast(^miniaudio.node)&c.group, 0); r != .SUCCESS {
-            log.errorf("audio: no muffling on the %v channel (attach: %v)", channel, r)
-            miniaudio.lpf_node_uninit(&c.muffle, nil)
-            continue
-        }
-        c.muffle_ok = true
     }
+}
+
+@(private = "file")
+channel_init :: proc(channel: Channel, parent: ^miniaudio.sound_group) {
+    e := &instance.engine
+    c := &instance.channels[channel]
+    if r := miniaudio.sound_group_init(e, {.NO_SPATIALIZATION}, parent, &c.group); r != .SUCCESS {
+        log.errorf("audio: no %v channel (sound_group_init: %v), its voices go straight out", channel, r)
+        return
+    }
+    c.ok = true
+    cfg := miniaudio.lpf_node_config_init(miniaudio.engine_get_channels(e), miniaudio.engine_get_sample_rate(e), MUFFLE_CUTOFF, 2)
+    if r := miniaudio.lpf_node_init(miniaudio.engine_get_node_graph(e), &cfg, nil, &c.muffle); r != .SUCCESS {
+        log.errorf("audio: no muffling on the %v channel (lpf_node_init: %v)", channel, r)
+        return
+    }
+    if r := miniaudio.node_attach_output_bus(cast(^miniaudio.node)&c.muffle, 0, cast(^miniaudio.node)&c.group, 0); r != .SUCCESS {
+        log.errorf("audio: no muffling on the %v channel (attach: %v)", channel, r)
+        miniaudio.lpf_node_uninit(&c.muffle, nil)
+        return
+    }
+    c.muffle_ok = true
+}
+
+@(private = "file")
+channel_uninit :: proc(channel: Channel) {
+    c := &instance.channels[channel]
+    if c.muffle_ok {
+        miniaudio.lpf_node_uninit(&c.muffle, nil)
+    }
+    if c.ok {
+        miniaudio.sound_group_uninit(&c.group)
+    }
+    c^ = {}
 }
 
 cleanup :: proc() {
@@ -107,15 +132,12 @@ cleanup :: proc() {
     }
     delete(instance.sounds)
     // Children before Master: a group can't go while others feed it.
-    #reverse for &c in instance.channels {
-        if c.muffle_ok {
-            miniaudio.lpf_node_uninit(&c.muffle, nil)
+    for channel in Channel {
+        if channel != .Master {
+            channel_uninit(channel)
         }
-        if c.ok {
-            miniaudio.sound_group_uninit(&c.group)
-        }
-        c = {}
     }
+    channel_uninit(.Master)
     miniaudio.engine_uninit(&instance.engine)
     instance.ok = false
 }

@@ -32,7 +32,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   `sound_load` (WAV/MP3/FLAC bytes) / `sound_load_from_file` → `Sound` (a heap handle, nil without a device:
   playing nil does nothing), `sound_play(volume, pitch, pan, loop, muffled, channel)` → `Voice` (change or
   stop one play; stale handles do nothing), a few voices per sound (the oldest is cut). Mixer: fixed channels
-  `Audio_Channel` (`.Master`, `.Music`, `.Effects` - the default -, `.Voice`), each a miniaudio sound group
+  `Audio_Channel` (`.Effects` - the default and the zero value, so a sound table that leaves the channel out
+  plays there -, `.Music`, `.Voice`, `.Master`; Master is set up first and torn down last), each a miniaudio sound group
   (Master into the endpoint, the others into Master) with its own volume (`audio_set_volume(channel, v)` /
   `audio_get_volume`) and its own low pass node feeding the group: a muffled voice (`voice_set_muffled`,
   cutoff `audio_set_muffle`) still follows its channel's volume. A voice is re-attached only when its target

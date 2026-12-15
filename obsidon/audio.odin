@@ -27,10 +27,11 @@ Voice :: audio.Voice
 // The mixer's channels. Every play goes to one (sound_play's `channel`,
 // .Effects unless told) and each has its own volume (audio_set_volume): one
 // slider each in a game's sound settings.
-//   .Master   everything: the other channels play under it
+//   .Effects  the default (also the zero value: a struct field left out
+//             plays here): what happens in the game
 //   .Music
-//   .Effects  the default: what happens in the game
 //   .Voice    speech
+//   .Master   everything: the other channels play under it
 Audio_Channel :: audio.Channel
 
 // Load an encoded sound (WAV, MP3 or FLAC bytes, e.g. from #load). `voices`:
