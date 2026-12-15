@@ -28,7 +28,15 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
 - `obsidon/internal/renderer/` — WebGPU renderer. `renderer.odin` (device, layouts, helpers), `resources.odin`
   (mesh/texture/shader/material/pipelines), `targets.odin` (render targets, bind groups), `frame.odin`
   (submission, shadow views, all passes), `wgsl/` (SSAO, blur, bloom, lens streaks, tonemap, blit, overlay, debug view)
-- `obsidon/internal/window/` (GLFW, input), `obsidon/internal/audio/`
+- `obsidon/internal/window/` (GLFW, input), `obsidon/internal/audio/` (miniaudio). Public: `audio.odin` -
+  `sound_load` (WAV/MP3/FLAC bytes) / `sound_load_from_file` → `Sound` (a heap handle, nil without a device:
+  playing nil does nothing), `sound_play(volume, pitch, pan, loop, muffled, channel)` → `Voice` (change or
+  stop one play; stale handles do nothing), a few voices per sound (the oldest is cut). Mixer: fixed channels
+  `Audio_Channel` (`.Master`, `.Music`, `.Effects` - the default -, `.Voice`), each a miniaudio sound group
+  (Master into the endpoint, the others into Master) with its own volume (`audio_set_volume(channel, v)` /
+  `audio_get_volume`) and its own low pass node feeding the group: a muffled voice (`voice_set_muffled`,
+  cutoff `audio_set_muffle`) still follows its channel's volume. A voice is re-attached only when its target
+  node changes (`Sound_Data.to`)
 - `obsidon/internal/llm/` — LLM inference on the renderer's device (`renderer.get_device`): `gguf.odin` (GGUF
   reader), `quant.odin` (CPU dequantization, GPU weight layouts: Q8_0 repacked, Q4_K as in
   the file, Q6_K padded to 212-byte blocks; `weights.wgsl` sections decode them), `tokenizer.odin` (byte-level BPE, the Qwen2
@@ -143,6 +151,9 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
   `instance`) so a newly loaded DLL can adopt it (`hot_reload_set_state`). Keep new engine state inside
   those structs, never in other package globals. Old DLLs stay loaded, so registered callbacks stay valid.
   GLFW callbacks are re-installed (`window.install_callbacks`).
+- **Audio**: a miniaudio `ma_sound` must never move once initialised (the node graph keeps its address
+  and it points into itself) - keep them on the heap behind handles, never return or copy one by value.
+  That was the old "sound doesn't play" bug.
 - **Text input**: `get_typed_text()` returns this frame's typed code points (GLFW char callback; Backspace
   arrives as `''`, key repeat included). Keys are still polled; the buffer clears in `poll_events`.
 
