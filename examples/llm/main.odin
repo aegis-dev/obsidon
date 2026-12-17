@@ -505,7 +505,20 @@ tokenize_test :: proc(model: ^obsidon.Llm_Model, path: string) -> bool {
         passed, len(cases), total_tokens, time.duration_milliseconds(time.since(start)))
     prompt := obsidon.llm_chat_prompt(model, "You are a pilot.", "Hi!", context.temp_allocator)
     fmt.printfln("chat prompt: %q -> %d tokens", prompt, len(obsidon.llm_tokenize(model, prompt, context.temp_allocator)))
-    return passed == len(cases)
+    // Conversations: one user turn == llm_chat_prompt; history as the template renders it.
+    one := [1]obsidon.Llm_Turn{{text = "Hi!"}}
+    same_one := obsidon.llm_chat_prompt_turns(model, "You are a pilot.", one[:], context.temp_allocator) == prompt
+    talk := [3]obsidon.Llm_Turn{{text = "Hi!"}, {assistant = true, text = "o7."}, {text = "Where are you?"}}
+    multi := obsidon.llm_chat_prompt_turns(model, "You are a pilot.", talk[:], context.temp_allocator)
+    think := "<think>\n\n</think>\n\n" if strings.has_suffix(prompt, "<think>\n\n</think>\n\n") else ""
+    want := fmt.tprintf("<|im_start|>system\nYou are a pilot.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\no7.<|im_end|>\n<|im_start|>user\nWhere are you?<|im_end|>\n<|im_start|>assistant\n%s", think)
+    same_multi := multi == want
+    fmt.printfln("chat prompt turns: one turn == llm_chat_prompt %v, conversation as the template %v", same_one, same_multi)
+    if !same_multi {
+        fmt.printfln("  got  %q", multi)
+        fmt.printfln("  want %q", want)
+    }
+    return passed == len(cases) && same_one && same_multi
 }
 
 // Every tensor: GPU layout read back and dequantized == the file dequantized.

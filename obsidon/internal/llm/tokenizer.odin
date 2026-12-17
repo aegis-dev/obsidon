@@ -392,10 +392,25 @@ detokenize :: proc(t: ^Tokenizer, tokens: []Token, special := false, allocator :
     return string(out[:])
 }
 
+// One turn of a conversation: the user's or the assistant's (a reply it gave).
+Turn :: struct {
+    assistant: bool,
+    text:      string,
+}
+
 // The model's chat prompt for one system + user turn, ending where the
 // assistant's reply starts. Thinking models get an empty think block (replies
 // without the reasoning preamble).
 chat_prompt :: proc(t: ^Tokenizer, system, user: string, allocator := context.allocator) -> string {
+    turns := [1]Turn{{text = user}}
+    return chat_prompt_turns(t, system, turns[:], allocator)
+}
+
+// The chat prompt for a conversation: the system message, then the turns in
+// order (normally ending with a user turn), ending where the assistant's next
+// reply starts. Earlier assistant turns carry no think block (as the models'
+// own templates render history); only the reply to come gets the empty one.
+chat_prompt_turns :: proc(t: ^Tokenizer, system: string, turns: []Turn, allocator := context.allocator) -> string {
     b := strings.builder_make(allocator)
     switch t.template {
     case .ChatML, .None:
@@ -404,9 +419,12 @@ chat_prompt :: proc(t: ^Tokenizer, system, user: string, allocator := context.al
             strings.write_string(&b, system)
             strings.write_string(&b, "<|im_end|>\n")
         }
-        strings.write_string(&b, "<|im_start|>user\n")
-        strings.write_string(&b, user)
-        strings.write_string(&b, "<|im_end|>\n<|im_start|>assistant\n")
+        for turn in turns {
+            strings.write_string(&b, "<|im_start|>assistant\n" if turn.assistant else "<|im_start|>user\n")
+            strings.write_string(&b, turn.text)
+            strings.write_string(&b, "<|im_end|>\n")
+        }
+        strings.write_string(&b, "<|im_start|>assistant\n")
         if t.think_start != TOKEN_NONE {
             strings.write_string(&b, "<think>\n\n</think>\n\n")
         }

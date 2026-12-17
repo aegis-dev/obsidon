@@ -74,6 +74,19 @@ llm_chat_prompt :: proc(model: ^Llm_Model, system, user: string, allocator := co
     return llm.chat_prompt(&model.tokenizer, system, user, allocator)
 }
 
+// One turn of a conversation for llm_chat_prompt_turns: the user's, or a reply
+// the assistant gave (assistant = true).
+Llm_Turn :: llm.Turn
+
+// A prompt in the model's chat format for a whole conversation: the system
+// message, then the turns in order (normally ending with the user's), ready for
+// the assistant's next reply. llm_chat_prompt is the one-turn case. Prompts of
+// a growing conversation share their start, so prefix reuse reads only the new
+// turns.
+llm_chat_prompt_turns :: proc(model: ^Llm_Model, system: string, turns: []Llm_Turn, allocator := context.allocator) -> string {
+    return llm.chat_prompt_turns(&model.tokenizer, system, turns, allocator)
+}
+
 // ---------------------------------------------------------------------------
 // Requests: queued, run over the next frames, never blocking.
 //
