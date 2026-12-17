@@ -68,7 +68,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   0 for pure latency), speed; `--no-f16`: f32 prompt tiles (the strict tolerances: `--gpu-test` must stay within
   0.02 nats of llama.cpp in f32; with f16 tiles 0.06); `--gpu-vs-cpu=examples/llm/reference_qwen3.json`: the GPU pass against the CPU
   reference on the loaded model's own weights (any format: checks the GPU decoders); `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
-  (same answers, fewer prompt tokens); `--dot4-bench`: packed int8 dot vs f16 / f32 FMA rate of this GPU;
+  (same answers, fewer prompt tokens); `--chat-test=FILE.json`: written replies to conversations (system, turns, samples, max_tokens, prefill) for prompt work; `--dot4-bench`: packed int8 dot vs f16 / f32 FMA rate of this GPU;
   `--shader-check=FILE.wgsl`: does a WGSL compute shader compile here; `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
   dispatch) - the first thing to run before touching a kernel)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions

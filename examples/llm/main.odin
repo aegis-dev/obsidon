@@ -20,6 +20,9 @@ package llm_bench
 // inference are compared. --budget=MS sets the GPU time per frame;
 // --max-budget=MS [--slowdown=F] makes it adaptive (up to MS while frames get
 // at most F slower, default 0.1).
+// --chat-test=FILE.json writes replies to conversations (system, turns of
+// {assistant, text}, samples, max_tokens): every sample's text, seeded 1..n, and
+// the time - for working on chat prompts with the game's engine and sampler.
 // --decide-test=FILE.json runs one-pass decisions (llm_decide) on lettered
 // cases (Space Sim Neo's tools/piloteval/export_choices.py: system, user,
 // answers, accept) through the scheduler and reports the accuracy per track,
@@ -58,6 +61,8 @@ Bench_Scene :: struct {
     gpu_test:       string,
     schedule_test:  string,
     decide_test:    string,
+    chat_test:      string,
+    chat:           Chat_Test,
     profile:        bool,
     shader_check:   string,
     dot4_bench:     bool,
@@ -101,6 +106,8 @@ main :: proc() {
             scene.check = true
         } else if strings.has_prefix(arg, "--schedule-test=") {
             scene.schedule_test = arg[len("--schedule-test="):]
+        } else if strings.has_prefix(arg, "--chat-test=") {
+            scene.chat_test = arg[len("--chat-test="):]
         } else if strings.has_prefix(arg, "--decide-test=") {
             scene.decide_test = arg[len("--decide-test="):]
         } else if strings.has_prefix(arg, "--cross-checks=") {
@@ -590,6 +597,11 @@ bench_update :: proc(s: ^obsidon.Scene) -> ^obsidon.Scene {
     }
     if scene.decide_test != "" && !scene.failed && scene.model != nil {
         if !decide_test_update(scene) {
+            return nil
+        }
+    }
+    if scene.chat_test != "" && !scene.failed && scene.model != nil {
+        if !chat_test_update(scene) {
             return nil
         }
     }
@@ -1303,4 +1315,80 @@ dot4_bench :: proc() {
         wgpu.ComputePipelineRelease(pipeline)
         wgpu.ShaderModuleRelease(module)
     }
+}
+
+// ---------------------------------------------------------------------------
+// --chat-test: written replies to conversations (prompt work)
+// ---------------------------------------------------------------------------
+
+Chat_Case :: struct {
+    id:         string,
+    system:     string,
+    turns:      []obsidon.Llm_Turn,
+    samples:    int, // default 3
+    max_tokens: int, // default 60
+    prefill:    string, // the reply's first words, written for the model (it continues)
+}
+
+Chat_Test :: struct {
+    frame:      int,
+    started:    bool,
+    cases:      []Chat_Case,
+    requests:   [dynamic]obsidon.Llm_Request,
+    owner:      [dynamic]int,
+    start_time: time.Time,
+}
+
+chat_test_update :: proc(scene: ^Bench_Scene) -> bool {
+    t := &scene.chat
+    model := scene.model
+    t.frame += 1
+    if t.frame < 5 {
+        return false
+    }
+    if !t.started {
+        data, err := os.read_entire_file(scene.chat_test, context.allocator)
+        if err != nil || json.unmarshal(data, &t.cases) != nil {
+            fmt.printfln("chat test: can't read %s", scene.chat_test)
+            scene.failed = true
+            return true
+        }
+        for c, i in t.cases {
+            prompt := obsidon.llm_chat_prompt_turns(model, c.system, c.turns, context.temp_allocator)
+            prompt = strings.concatenate({prompt, c.prefill}, context.temp_allocator)
+            n := c.samples if c.samples > 0 else 3
+            for k in 0..<n {
+                params := obsidon.LLM_DEFAULT_PARAMS
+                params.max_tokens = c.max_tokens if c.max_tokens > 0 else 60
+                params.seed = u64(k + 1)
+                append(&t.requests, obsidon.llm_generate(model, prompt, params))
+                append(&t.owner, i)
+            }
+        }
+        t.start_time = time.now()
+        t.started = true
+        return false
+    }
+    for r in t.requests {
+        st := obsidon.llm_status(r)
+        if st == .Queued || st == .Running {
+            return false
+        }
+    }
+    last := -1
+    for r, k in t.requests {
+        i := t.owner[k]
+        if i != last {
+            c := t.cases[i]
+            fmt.printfln("chat test: == %s", c.id)
+            if len(c.turns) > 0 {
+                fmt.printfln("chat test:    > %s", c.turns[len(c.turns) - 1].text)
+            }
+            last = i
+        }
+        fmt.printfln("chat test:    %q", strings.concatenate({t.cases[i].prefill, obsidon.llm_text(r)}, context.temp_allocator))
+        obsidon.llm_release(r)
+    }
+    fmt.printfln("chat test: %d replies in %.1f s", len(t.requests), time.duration_seconds(time.since(t.start_time)))
+    return true
 }

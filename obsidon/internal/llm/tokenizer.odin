@@ -147,13 +147,23 @@ tokenizer_init :: proc(t: ^Tokenizer, g: ^Gguf) -> bool {
     t.eot = t.ids["<|im_end|>"] or_else TOKEN_NONE
     t.think_start = t.ids["<think>"] or_else TOKEN_NONE
     template := gguf_get_string(g, "tokenizer.chat_template")
-    if !strings.contains(template, "<think>") {
-        // The token alone isn't enough: some models carry it in the vocab but
-        // their template never thinks (MNN-Pocket); an empty think block would
-        // be a prompt they never saw.
-        t.think_start = TOKEN_NONE
+    if template == "" {
+        // No template in the file (some re-uploads, e.g. an abliterated Qwen3):
+        // the architecture's own. Qwen3 thinks unless told not to, so it needs the
+        // empty think block, or it starts reasoning instead of answering.
+        if gguf_get_string(g, "general.architecture") != "qwen3" {
+            t.think_start = TOKEN_NONE
+        }
+        t.template = .ChatML if "<|im_start|>" in t.ids else .None
+    } else {
+        if !strings.contains(template, "<think>") {
+            // The token alone isn't enough: some models carry it in the vocab but
+            // their template never thinks (MNN-Pocket); an empty think block would
+            // be a prompt they never saw.
+            t.think_start = TOKEN_NONE
+        }
+        t.template = .ChatML if strings.contains(template, "<|im_start|>") else .None
     }
-    t.template = .ChatML if strings.contains(template, "<|im_start|>") else .None
     build_byte_map(t)
     return true
 }
