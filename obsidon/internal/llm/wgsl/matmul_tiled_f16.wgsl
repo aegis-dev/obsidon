@@ -4,6 +4,9 @@
 // partial sums, which are added to f32 accumulators after every step (the
 // rounding error stays that of 32 terms). Weights and inputs are converted
 // from f32 when staged.
+// Weights are staged 16 at a time (w_quad16: Q4_K decodes a sub-block's scales once).
+// Passes of WIDE_MIN_ROWS rows and more use matmul_tiled_wide_f16.wgsl (128-output
+// tiles: more products per workgroup-memory load, but too few workgroups below that).
 // Dispatch: x = ceil(range / TO), y = ceil(rows / TR).
 
 @group(0) @binding(1) var<storage, read> Info: array<u32>;
@@ -20,6 +23,16 @@ const FLUSH: u32 = 32u; // f16 partial sums go into the f32 accumulators every F
 
 var<workgroup> Ws: array<vec4<f16>, 512>; // [k][o / 4]
 var<workgroup> Xs: array<vec4<f16>, 512>; // [k][r / 4]
+
+// Weights quad kq (k = kq*4 .. +3) of output ol into the tile.
+fn stage_w(kq: u32, ol: u32, w: vec4<f32>) {
+    let wh = vec4<f16>(w);
+    let wi = kq * 4u * 16u + ol / 4u;
+    Ws[wi][ol % 4u] = wh.x;
+    Ws[wi + 16u][ol % 4u] = wh.y;
+    Ws[wi + 32u][ol % 4u] = wh.z;
+    Ws[wi + 48u][ol % 4u] = wh.w;
+}
 
 fn store(r: u32, rows: u32, o0: u32, o_end: u32, v: vec4<f32>) {
     if (r >= rows) {
@@ -47,21 +60,22 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     var a2 = vec4<f32>(0.0);
     var a3 = vec4<f32>(0.0);
     for (var k0 = 0u; k0 < P.k; k0 += TK) {
+        // weights: TO x TK = 64 x 32 = 128 runs of 16 (w_quad16), threads 0..127
+        if (li < 128u) {
+            let ol = li / 2u;
+            let kq0 = (li % 2u) * 4u;
+            var w = Quad4(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+            if (o0 + ol < o_end) {
+                w = w_quad16((o0 + ol) * P.k + k0 + kq0 * 4u);
+            }
+            stage_w(kq0, ol, w.a);
+            stage_w(kq0 + 1u, ol, w.b);
+            stage_w(kq0 + 2u, ol, w.c);
+            stage_w(kq0 + 3u, ol, w.d);
+        }
         for (var n = 0u; n < 2u; n++) {
             let q = li + n * 256u;
-            let ol = q / KQ;
             let kq = q % KQ;
-            var w = vec4<f32>(0.0);
-            if (o0 + ol < o_end) {
-                w = w_quad((o0 + ol) * P.k + k0 + kq * 4u);
-            }
-            let wh = vec4<f16>(w);
-            let wi = kq * 4u * 16u + ol / 4u;
-            Ws[wi][ol % 4u] = wh.x;
-            Ws[wi + 16u][ol % 4u] = wh.y;
-            Ws[wi + 32u][ol % 4u] = wh.z;
-            Ws[wi + 48u][ol % 4u] = wh.w;
-
             let rl = q / KQ;
             var x = vec4<f32>(0.0);
             if (r0 + rl < rows) {

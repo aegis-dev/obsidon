@@ -37,6 +37,7 @@ WEIGHTS_WGSL     :: string(#load("wgsl/weights.wgsl"))
 MATMUL_WGSL      :: string(#load("wgsl/matmul.wgsl"))
 MATMUL_TILED_WGSL :: string(#load("wgsl/matmul_tiled.wgsl"))
 MATMUL_TILED_F16_WGSL :: string(#load("wgsl/matmul_tiled_f16.wgsl"))
+MATMUL_TILED_WIDE_F16_WGSL :: string(#load("wgsl/matmul_tiled_wide_f16.wgsl"))
 EMBED_WGSL       :: string(#load("wgsl/embed.wgsl"))
 RMS_NORM_WGSL    :: string(#load("wgsl/rms_norm.wgsl"))
 ROPE_WGSL        :: string(#load("wgsl/rope.wgsl"))
@@ -54,7 +55,9 @@ MATMUL_Q4K_OUTS :: 64 // matmul_q4k.wgsl OUTS
 MATMUL_Q6K_OUTS :: 64 // matmul_q6k.wgsl OUTS
 MATMUL_ROWS :: 8 // matmul.wgsl ROWS (section R8)
 SMALL_SECTIONS := [3]string{"R1", "R2", "R4"} // matmul.wgsl for passes of 1, 2, 3-4 rows
-MATMUL_TILE :: 64 // matmul_tiled.wgsl TO = TR
+MATMUL_TILE :: 64 // matmul_tiled.wgsl TO = TR; matmul_tiled_f16.wgsl TR
+MATMUL_TILE_WIDE :: 128 // matmul_tiled_wide_f16.wgsl TO
+WIDE_MIN_ROWS :: 128 // passes with this many rows use the wide tiles (f16)
 TILED_MIN_ROWS :: MATMUL_ROWS + 1 // passes with this many rows use the tiled kernels
 ATTENTION_QUERIES :: 16 // attention_tiled.wgsl Q_PER_WG
 PARAMS_STRIDE :: 256 // uniform offset alignment
@@ -101,6 +104,10 @@ Dispatch :: struct {
     tiled_bind_group: wgpu.BindGroup,
     tiled_x:          int,
     tiled_rows:       int,
+    // f16 matmuls: wider tiles for passes of WIDE_MIN_ROWS rows and more
+    wide_pipeline:    wgpu.ComputePipeline,
+    wide_bind_group:  wgpu.BindGroup,
+    wide_x:           int,
     // Matmul: kernels for passes of 1, 2 or 4 rows (decoding; SMALL_SECTIONS)
     small: [3]struct { pipeline: wgpu.ComputePipeline, bind_group: wgpu.BindGroup, outs: int }, // outs: per workgroup
     grid:       Grid,
@@ -190,6 +197,7 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     case "matmul":      source = MATMUL_WGSL
     case "matmul_tiled": source = MATMUL_TILED_WGSL
     case "matmul_tiled_f16": source = MATMUL_TILED_F16_WGSL
+    case "matmul_tiled_wide_f16": source = MATMUL_TILED_WIDE_F16_WGSL
     case "embed":       source = EMBED_WGSL
     case "rms_norm":    source = RMS_NORM_WGSL
     case "rope":        source = ROPE_WGSL
@@ -311,6 +319,12 @@ add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y
         add_dispatch(c, label, pipeline, {n = u32(n), k = u32(k), aux = u32(w.aux), extra = u32(first), kv_heads = u32(last)},
             .Matmul, rows_sel, last - first, {c.info, w.buffer, x, y}, f64(w.bytes) * share, f64(k + n) * 4 * share)
         add_tiled(c, tiled, {c.info, w.buffer, x, y}, (last - first + MATMUL_TILE - 1) / MATMUL_TILE, MATMUL_TILE)
+        if tiled_kernel == "matmul_tiled_f16" {
+            d := &c.graph[len(c.graph) - 1]
+            d.wide_pipeline = get_pipeline(c, "matmul_tiled_wide_f16", "", w.type, true)
+            d.wide_bind_group = make_bind_group(c, label, d.wide_pipeline, len(c.params_cpu) - PARAMS_STRIDE, {c.info, w.buffer, x, y})
+            d.wide_x = (last - first + MATMUL_TILE_WIDE - 1) / MATMUL_TILE_WIDE
+        }
         d := &c.graph[len(c.graph) - 1]
         for &small, i in d.small {
             if decode_kernel != "" {
@@ -461,6 +475,9 @@ gpu_context_destroy :: proc(c: ^Gpu_Context) {
         if d.tiled_bind_group != nil {
             wgpu.BindGroupRelease(d.tiled_bind_group)
         }
+        if d.wide_bind_group != nil {
+            wgpu.BindGroupRelease(d.wide_bind_group)
+        }
         for small in d.small {
             if small.bind_group != nil {
                 wgpu.BindGroupRelease(small.bind_group)
@@ -610,6 +627,10 @@ gpu_pass_encode :: proc(c: ^Gpu_Context, pass: wgpu.ComputePassEncoder, rows: in
             pipeline, bind_group = d.tiled_pipeline, d.tiled_bind_group
             x = u32(d.tiled_x)
             y = u32((n + d.tiled_rows - 1) / d.tiled_rows)
+            if n >= WIDE_MIN_ROWS && d.wide_pipeline != nil {
+                pipeline, bind_group = d.wide_pipeline, d.wide_bind_group
+                x = u32(d.wide_x)
+            }
         }
         assert(x <= 65535 && y <= 65535)
         wgpu.ComputePassEncoderSetPipeline(pass, pipeline)

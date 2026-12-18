@@ -46,7 +46,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
   picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding ( the tiled
   `matmul_tiled.wgsl` `matmul_q4k.wgsl` for Q4_K passes of 1-4 rows: a thread takes units of 32 weights for 4 outputs, the activations loaded once for them - the generic kernel was bound by activation loads, not weight bytes; `matmul_q6k.wgsl` the same for Q6_K (64-weight units); `Llm_Settings.generic_decode` / bench `--generic-decode` for comparisons), the tiled `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
-  math when the device has ShaderF16 - kernels named `*_f16` get `enable f16;` first; `Llm_Settings.no_f16`) and flash-style `attention_tiled.wgsl` for 9+ rows),
+  math when the device has ShaderF16 - 64 x 64 tiles below 128 rows, `matmul_tiled_wide_f16.wgsl` 128 x 64 tiles (8 x 4 per thread) from 128 rows; weights staged 16 at a time through `w_quad16` (`weights.wgsl`: Q4_K decodes a sub-block's scales once) - kernels named `*_f16` get `enable f16;` first; `Llm_Settings.no_f16`) and flash-style `attention_tiled.wgsl` for 9+ rows),
   `scheduler.odin` (requests, sequence slots with prefix reuse - each slot remembers the tokens in its KV cache,
   a request takes the free slot holding the longest start of its prompt and reads only the rest - continuous batching, a pass spread over frames by a GPU time
   budget calibrated with timestamp queries, GPU sampling - restricted to a decision's answer tokens when it has
