@@ -53,7 +53,7 @@ Settings :: struct {
     // f32 math everywhere, even when the device has ShaderF16 (the prompt
     // matmuls use f16 tiles there: faster, ~1e-3 relative rounding).
     no_f16: bool,
-    generic_q4k: bool, // Q4_K decoding through the generic matmul (w_quad) instead of matmul_q4k.wgsl (comparisons)
+    generic_decode: bool, // Q4_K / Q6_K decoding through the generic matmul (w_quad) instead of matmul_q4k / q6k.wgsl (comparisons)
 }
 
 DEFAULT_SETTINGS :: Settings{max_sequences = 4, context_size = 1024, frame_budget_ms = 2}

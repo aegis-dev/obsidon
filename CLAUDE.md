@@ -45,7 +45,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
   picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding ( the tiled
-  `matmul_tiled.wgsl` `matmul_q4k.wgsl` for Q4_K passes of 1-4 rows: a thread takes units of 32 weights for 4 outputs, the activations loaded once for them - the generic kernel was bound by activation loads, not weight bytes; `Llm_Settings.generic_q4k` / bench `--generic-q4k` for comparisons), the tiled `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
+  `matmul_tiled.wgsl` `matmul_q4k.wgsl` for Q4_K passes of 1-4 rows: a thread takes units of 32 weights for 4 outputs, the activations loaded once for them - the generic kernel was bound by activation loads, not weight bytes; `matmul_q6k.wgsl` the same for Q6_K (64-weight units); `Llm_Settings.generic_decode` / bench `--generic-decode` for comparisons), the tiled `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
   math when the device has ShaderF16 - kernels named `*_f16` get `enable f16;` first; `Llm_Settings.no_f16`) and flash-style `attention_tiled.wgsl` for 9+ rows),
   `scheduler.odin` (requests, sequence slots with prefix reuse - each slot remembers the tokens in its KV cache,
   a request takes the free slot holding the longest start of its prompt and reads only the rest - continuous batching, a pass spread over frames by a GPU time
@@ -137,6 +137,10 @@ Shader compile errors panic with the full generated WGSL (line-numbered) in the 
 - WGSL kernels: never index a private (function) array with a loop variable in a hot loop - drivers put it in
   scratch memory (the tiled matmul ran 2.6x slower that way); use named vec4 accumulators. Profile with the
   bench's `--profile` before and after a kernel change.
+- Decode kernels (`matmul_q4k` / `matmul_q6k`): check batched texts after any change - bench `--schedule-test` with
+  and without `--generic-decode` must print the same texts (4 requests decode together). `--gpu-vs-cpu` only covers
+  one row: a Q6_K version with its rows written out one after another gave wrong rows 1-2 in 4-row passes on the
+  AMD driver while one row was exact (fixed by a row loop).
 - Pipelines are created lazily per (shader, pass kind), so graphics settings can change at runtime
   (`apply_config` recreates targets and bind groups, only when a setting they depend on changed).
 - Bind groups: surface shaders use group 0 = frame layout (frame, draws, lights, sun shadow array,

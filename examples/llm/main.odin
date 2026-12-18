@@ -67,7 +67,7 @@ Bench_Scene :: struct {
     shader_check:   string,
     dot4_bench:     bool,
     no_f16:         bool,
-    generic_q4k:    bool,
+    generic_decode: bool,
     gpu_vs_cpu:     string,
     prefix_test:    string,
     pre:            Prefix_Test,
@@ -97,8 +97,8 @@ main :: proc() {
             scene.gpu_vs_cpu = arg[len("--gpu-vs-cpu="):]
         } else if arg == "--no-f16" {
             scene.no_f16 = true
-        } else if arg == "--generic-q4k" {
-            scene.generic_q4k = true
+        } else if arg == "--generic-decode" {
+            scene.generic_decode = true
         } else if strings.has_prefix(arg, "--shader-check=") {
             scene.shader_check = arg[len("--shader-check="):]
         } else if arg == "--dot4-bench" {
@@ -156,7 +156,7 @@ bench_create :: proc(s: ^obsidon.Scene) {
         settings.frame_budget_ms = scene.budget_ms
     }
     settings.no_f16 = scene.no_f16
-    settings.generic_q4k = scene.generic_q4k
+    settings.generic_decode = scene.generic_decode
     if scene.max_budget_ms > 0 {
         settings.max_frame_budget_ms = scene.max_budget_ms
         settings.max_frame_slowdown = scene.slowdown if scene.slowdown > 0 else 0.1

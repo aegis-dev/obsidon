@@ -94,7 +94,7 @@ gpu_layout_size :: proc(t: Ggml_Type, elements: int) -> (bytes: int, aux_words: 
     case .Q4_K:
         return elements / 256 * Q4_K_BLOCK, 0 // the file's blocks as they are (144 bytes)
     case .Q6_K:
-        return elements / 256 * Q6_K_GPU_BLOCK, 0 // 210-byte blocks padded to 212
+        return elements / 256 * Q6_K_GPU_BLOCK, 0 // 210-byte blocks padded to 212 (whole words; not 16 bytes: the 1.7B's output matrix would pass the 256 MiB binding limit)
     }
     return 0, 0
 }
