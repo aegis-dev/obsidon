@@ -44,8 +44,8 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   pre-tokenizer written out by hand, special tokens, ChatML), `reference.odin` (CPU f32 forward pass, the
   oracle for the GPU kernels), `gpu.odin` (the GPU forward pass: buffers, KV cache, the pass built once as a
   list of dispatches and replayed per batch of rows; big matmuls split into ~8 MB dispatches; each dispatch
-  picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding, the tiled
-  `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
+  picks its kernel by the pass's rows: `matmul.wgsl` sections R1 / R2 / R4 / R8 for decoding ( the tiled
+  `matmul_tiled.wgsl` `matmul_q4k.wgsl` for Q4_K passes of 1-4 rows: a thread takes units of 32 weights for 4 outputs, the activations loaded once for them - the generic kernel was bound by activation loads, not weight bytes; `Llm_Settings.generic_q4k` / bench `--generic-q4k` for comparisons), the tiled `matmul_tiled.wgsl` (64 x 64 tiles in workgroup memory; `matmul_tiled_f16.wgsl` with f16 tiles and packed f16
   math when the device has ShaderF16 - kernels named `*_f16` get `enable f16;` first; `Llm_Settings.no_f16`) and flash-style `attention_tiled.wgsl` for 9+ rows),
   `scheduler.odin` (requests, sequence slots with prefix reuse - each slot remembers the tokens in its KV cache,
   a request takes the free slot holding the longest start of its prompt and reads only the rest - continuous batching, a pass spread over frames by a GPU time

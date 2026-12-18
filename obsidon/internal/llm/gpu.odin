@@ -45,9 +45,11 @@ ATTENTION_WGSL   :: string(#load("wgsl/attention.wgsl"))
 ATTENTION_TILED_WGSL :: string(#load("wgsl/attention_tiled.wgsl"))
 ELEMENTWISE_WGSL :: string(#load("wgsl/elementwise.wgsl"))
 SAMPLE_WGSL      :: string(#load("wgsl/sample.wgsl"))
+MATMUL_Q4K_WGSL  :: string(#load("wgsl/matmul_q4k.wgsl"))
 
 WORKGROUP :: 256
 MATMUL_OUTS :: 4 // matmul.wgsl OUTS
+MATMUL_Q4K_OUTS :: 64 // matmul_q4k.wgsl OUTS
 MATMUL_ROWS :: 8 // matmul.wgsl ROWS (section R8)
 SMALL_SECTIONS := [3]string{"R1", "R2", "R4"} // matmul.wgsl for passes of 1, 2, 3-4 rows
 MATMUL_TILE :: 64 // matmul_tiled.wgsl TO = TR
@@ -99,6 +101,7 @@ Dispatch :: struct {
     tiled_rows:       int,
     // Matmul: kernels for passes of 1, 2 or 4 rows (decoding; SMALL_SECTIONS)
     small: [3]struct { pipeline: wgpu.ComputePipeline, bind_group: wgpu.BindGroup },
+    small_outs: int, // outputs per workgroup of the small kernels
     grid:       Grid,
     rows_sel:   int,
     per_row:    int,
@@ -194,6 +197,7 @@ get_pipeline :: proc(c: ^Gpu_Context, kernel: string, section: string, weights: 
     case "attention_tiled": source = ATTENTION_TILED_WGSL
     case "elementwise": source = ELEMENTWISE_WGSL
     case "sample":      source = SAMPLE_WGSL
+    case "matmul_q4k":  source = MATMUL_Q4K_WGSL
     case: panic("llm: unknown kernel")
     }
     b := strings.builder_make(context.temp_allocator)
@@ -283,6 +287,9 @@ layer_tensor :: proc(m: ^Model, layer: int, name: string) -> ^Tensor {
 add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y: wgpu.Buffer, rows_sel := ROWS_ALL) {
     k, n := w.dims[0], w.dims[1]
     assert(k % 4 == 0)
+    // Q4_K: passes of 1-4 rows (decoding) use matmul_q4k.wgsl - units of 32
+    // weights for 4 outputs per thread, the activations loaded once for them.
+    q4k := w.type == .Q4_K && !c.m.settings.generic_q4k
     pipeline := get_pipeline(c, "matmul", "R8", w.type, true)
     // f16 tiles when the device has ShaderF16 (Llm_Settings.no_f16 forces f32).
     tiled_kernel := "matmul_tiled_f16" if renderer.has_f16() && !c.m.settings.no_f16 else "matmul_tiled"
@@ -296,8 +303,9 @@ add_matmul :: proc(c: ^Gpu_Context, label: string, w: ^Tensor, x: wgpu.Buffer, y
             .Matmul, rows_sel, last - first, {c.info, w.buffer, x, y}, f64(w.bytes) * share, f64(k + n) * 4 * share)
         add_tiled(c, tiled, {c.info, w.buffer, x, y}, (last - first + MATMUL_TILE - 1) / MATMUL_TILE, MATMUL_TILE)
         d := &c.graph[len(c.graph) - 1]
+        d.small_outs = MATMUL_Q4K_OUTS if q4k else MATMUL_OUTS
         for &small, i in d.small {
-            small.pipeline = get_pipeline(c, "matmul", SMALL_SECTIONS[i], w.type, true)
+            small.pipeline = get_pipeline(c, "matmul_q4k", SMALL_SECTIONS[i]) if q4k else get_pipeline(c, "matmul", SMALL_SECTIONS[i], w.type, true)
             small.bind_group = make_bind_group(c, label, small.pipeline, len(c.params_cpu) - PARAMS_STRIDE, {c.info, w.buffer, x, y})
         }
     }
@@ -578,6 +586,7 @@ gpu_pass_encode :: proc(c: ^Gpu_Context, pass: wgpu.ComputePassEncoder, rows: in
             if n <= 4 && d.small[0].pipeline != nil {
                 small := d.small[0 if n == 1 else (1 if n == 2 else 2)]
                 pipeline, bind_group = small.pipeline, small.bind_group
+                x = u32((d.per_row + d.small_outs - 1) / d.small_outs)
             }
         case .Workgroups:
             x = u32(n * d.per_row)
