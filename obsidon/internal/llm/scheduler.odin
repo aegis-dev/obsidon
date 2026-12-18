@@ -69,7 +69,14 @@ Params :: struct {
     dry_multiplier:     f32, // 0: off (llama.cpp suggests 0.8)
     dry_base:           f32, // 0: 1.75
     dry_allowed_length: int, // 0: 2
+    // Prefix reuse: a request without a real match in any slot (MIN_PREFIX_REUSE
+    // tokens) takes the free slot with the lowest cache priority, then the least
+    // recently used - so one-off prompts don't push out prompts that come back
+    // (a fixed instruction, a conversation that grows).
+    cache_priority:     int,
 }
+
+MIN_PREFIX_REUSE :: 16 // a shorter common start (the chat template's first tokens) isn't worth keeping a slot over
 
 DEFAULT_PARAMS :: Params{max_tokens = 128, temperature = 0.7, min_p = 0.05}
 
@@ -88,6 +95,22 @@ Request :: struct {
     choice:      int,  // index into choices once done, else -1
     probs:       [MAX_CHOICES]f32,
     penalty:     [dynamic]Token, // the tokens of params.penalty_text
+    // Timing (request_info)
+    reused:      int,       // prompt tokens found in the slot's KV cache
+    queued_at:   time.Tick,
+    admitted_at: time.Tick, // got a slot
+    first_at:    time.Tick, // first output token back
+    done_at:     time.Tick,
+}
+
+// Where a request's time went (seconds; 0 while that phase hasn't ended).
+Request_Info :: struct {
+    prompt_tokens: int,
+    reused_tokens: int, // of them, found in a slot's KV cache (prefix reuse): not read again
+    output_tokens: int,
+    wait:          f64, // queued until a slot was free
+    prompt:        f64, // reading the prompt, until the first output token
+    generate:      f64, // the rest of the reply
 }
 
 Handle :: struct {
@@ -137,6 +160,7 @@ Scheduler :: struct {
     slot_owner: []int,        // request per sequence slot, -1 free
     slot_cache: [][dynamic]Token, // per slot: the tokens its KV cache holds (positions 0 ..)
     slot_used:  []int,        // per slot: the pass that last wrote it (least recently used goes first)
+    slot_priority: []int,     // per slot: the cache priority of the request that last held it
 
     // The pass in flight
     phase:         Phase,
@@ -186,6 +210,7 @@ scheduler_create :: proc(m: ^Model) -> (s: ^Scheduler, ok: bool) {
     s.gpu = gpu
     s.slot_owner = make([]int, m.settings.max_sequences)
     s.slot_cache = make([][dynamic]Token, m.settings.max_sequences)
+    s.slot_priority = make([]int, m.settings.max_sequences)
     s.slot_used = make([]int, m.settings.max_sequences)
     for &o in s.slot_owner do o = -1
     device := renderer.get_device()
@@ -231,6 +256,7 @@ scheduler_destroy :: proc(s: ^Scheduler) {
         delete(c)
     }
     delete(s.slot_cache)
+    delete(s.slot_priority)
     delete(s.slot_used)
     delete(s.rows)
     delete(s.outputs)
@@ -305,6 +331,9 @@ queue_request :: proc(m: ^Model, prompt: string, params: Params, answers: []stri
     r.probs = {}
     r.prompt_done = 0
     r.slot = -1
+    r.reused = 0
+    r.queued_at = time.tick_now()
+    r.admitted_at, r.first_at, r.done_at = {}, {}, {}
     tokenize(&m.tokenizer, prompt, &r.prompt, add_bos = m.tokenizer.add_bos)
     answers_ok := true
     if answers != nil {
@@ -344,6 +373,23 @@ request_of :: proc(h: Handle) -> ^Request {
     }
     r := &h.model.sched.requests[h.index]
     return r if r.in_use && r.generation == h.generation else nil
+}
+
+request_info :: proc(h: Handle) -> (info: Request_Info) {
+    r := request_of(h)
+    if r == nil {
+        return
+    }
+    span :: proc(a, b: time.Tick) -> f64 {
+        return time.duration_seconds(time.tick_diff(a, b)) if a != {} && b != {} else 0
+    }
+    info.prompt_tokens = len(r.prompt)
+    info.reused_tokens = r.reused
+    info.output_tokens = len(r.output)
+    info.wait = span(r.queued_at, r.admitted_at)
+    info.prompt = span(r.admitted_at, r.first_at)
+    info.generate = span(r.first_at, r.done_at)
+    return
 }
 
 status :: proc(h: Handle) -> Status {
@@ -411,6 +457,7 @@ cancel :: proc(h: Handle) {
     // The slot is free at once: a pass in flight skips rows whose slot has no
     // owner, and slots are only handed out between passes.
     r.status = .Cancelled
+    r.done_at = time.tick_now()
     free_slot(s, r)
 }
 
@@ -526,15 +573,16 @@ adapt_budget :: proc(m: ^Model, s: ^Scheduler) {
 }
 
 // Queued requests take free slots, oldest first: the slot whose KV cache
-// holds the longest start of the prompt (that part isn't read again), else
-// the least recently used one. The prompt's last token is always read (its
-// row gives the first output).
+// holds the longest start of the prompt (that part isn't read again; at least
+// MIN_PREFIX_REUSE tokens), else the one with the lowest cache priority, then
+// the least recently used. The prompt's last token is always read (its row
+// gives the first output).
 @(private)
 admit :: proc(m: ^Model, s: ^Scheduler) {
     for len(s.queue) > 0 {
         index := s.queue[0]
         r := &s.requests[index]
-        best, best_common := -1, -1
+        best, best_common, best_match := -1, -1, -1
         for slot in 0..<len(s.slot_owner) {
             if s.slot_owner[slot] >= 0 {
                 continue
@@ -546,8 +594,18 @@ admit :: proc(m: ^Model, s: ^Scheduler) {
                     common += 1
                 }
             }
-            if common > best_common || (common == best_common && s.slot_used[slot] < s.slot_used[best]) {
-                best, best_common = slot, common
+            match := common if common >= MIN_PREFIX_REUSE else 0
+            better := best < 0 || match > best_match
+            if best >= 0 && match == best_match {
+                if match > 0 {
+                    better = s.slot_used[slot] < s.slot_used[best]
+                } else {
+                    p, bp := s.slot_priority[slot], s.slot_priority[best]
+                    better = p < bp || (p == bp && s.slot_used[slot] < s.slot_used[best])
+                }
+            }
+            if better {
+                best, best_common, best_match = slot, common, match
             }
         }
         if best < 0 {
@@ -557,6 +615,9 @@ admit :: proc(m: ^Model, s: ^Scheduler) {
         r.slot = best
         r.status = .Running
         r.prompt_done = best_common
+        r.reused = best_common
+        r.admitted_at = time.tick_now()
+        s.slot_priority[best] = r.params.cache_priority
         s.slot_owner[best] = index
         resize(&s.slot_cache[best], best_common) // later positions get overwritten
         s.stats.reused_tokens += best_common
@@ -895,12 +956,16 @@ finish_pass :: proc(m: ^Model, s: ^Scheduler) {
         }
         tok := Token(tokens[i])
         append(&r.output, tok)
+        if len(r.output) == 1 {
+            r.first_at = time.tick_now()
+        }
         s.stats.generated_tokens += 1
         s.rate_count += 1
         if len(r.choices) > 0 {
             r.choice, _ = slice.linear_search(r.choices[:], tok)
             copy(r.probs[:], probs[i * CHOICE_STRIDE:][:len(r.choices)])
             r.status = .Done if r.choice >= 0 else .Failed
+            r.done_at = time.tick_now()
             continue
         }
         t := &m.tokenizer
@@ -911,6 +976,7 @@ finish_pass :: proc(m: ^Model, s: ^Scheduler) {
         full := len(r.prompt) + len(r.output) >= s.gpu.n_ctx
         if stop || len(r.output) >= r.params.max_tokens || full {
             r.status = .Done
+            r.done_at = time.tick_now()
         }
     }
     if tokens != nil {

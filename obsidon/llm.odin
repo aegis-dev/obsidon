@@ -171,6 +171,15 @@ llm_decision_probs :: proc(request: Llm_Request) -> []f32 {
     return llm.choice_probs(request)
 }
 
+// Where a request's time went: prompt tokens (and how many prefix reuse found
+// in a slot's KV cache), output tokens, seconds waiting for a slot, reading the
+// prompt and generating. Valid until the request is released.
+Llm_Request_Info :: llm.Request_Info
+
+llm_request_info :: proc(request: Llm_Request) -> Llm_Request_Info {
+    return llm.request_info(request)
+}
+
 llm_stats :: proc(model: ^Llm_Model) -> Llm_Stats {
     return model.sched.stats if model.sched != nil else {}
 }
