@@ -1064,6 +1064,36 @@ profile_pass :: proc(model: ^obsidon.Llm_Model) -> bool {
                 best[i] = ms if rep == 1 else min(best[i], ms)
             }
         }
+        // The whole pass in one compute pass (as the scheduler encodes it): the
+        // real GPU time, gaps between dispatches included.
+        one_pass := f64(1e30)
+        for rep in 0..<4 {
+            llm.gpu_pass_upload(c, table, outputs)
+            encoder := wgpu.DeviceCreateCommandEncoder(device, nil)
+            writes := wgpu.PassTimestampWrites{querySet = queries, beginningOfPassWriteIndex = 0, endOfPassWriteIndex = 1}
+            pass := wgpu.CommandEncoderBeginComputePass(encoder, &wgpu.ComputePassDescriptor{timestampWrites = &writes})
+            llm.gpu_pass_encode(c, pass, rows, len(outputs))
+            wgpu.ComputePassEncoderEnd(pass)
+            wgpu.ComputePassEncoderRelease(pass)
+            commands := wgpu.CommandEncoderFinish(encoder, nil)
+            wgpu.QueueSubmit(queue, {commands})
+            wgpu.CommandBufferRelease(commands)
+            wgpu.CommandEncoderRelease(encoder)
+            wait_gpu()
+            encoder = wgpu.DeviceCreateCommandEncoder(device, nil)
+            wgpu.CommandEncoderResolveQuerySet(encoder, queries, 0, 2, resolve, 0)
+            commands = wgpu.CommandEncoderFinish(encoder, nil)
+            wgpu.QueueSubmit(queue, {commands})
+            wgpu.CommandBufferRelease(commands)
+            wgpu.CommandEncoderRelease(encoder)
+            ticks: [2]u64
+            if !llm.read_buffer_blocking(resolve, 0, ([^]u8)(&ticks)[:16]) {
+                return false
+            }
+            if rep > 0 {
+                one_pass = min(one_pass, f64(ticks[1] - ticks[0]) * period / 1e6)
+            }
+        }
         Kind :: struct { ms: f64, count: int, bytes: f64, flops: f64 }
         kinds: map[string]Kind
         defer delete(kinds)
@@ -1086,7 +1116,8 @@ profile_pass :: proc(model: ^obsidon.Llm_Model) -> bool {
             total += best[i]
         }
         slice.sort_by(order[:], proc(a, b: string) -> bool { return a < b })
-        fmt.printfln("profile: %d row(s): GPU %.2f ms (sum of dispatches), wall %.2f ms -> %.0f tokens/s", rows, total, wall_best, f64(rows) / (total / 1000))
+        fmt.printfln("profile: %d row(s): GPU %.2f ms (sum of dispatches), %.2f ms in one compute pass (%+.1f us per dispatch), wall %.2f ms (one pass per dispatch) -> %.0f tokens/s",
+            rows, total, one_pass, 1000 * (one_pass - total) / f64(n), wall_best, f64(rows) / (one_pass / 1000))
         fmt.printfln("  %-16s %5s %9s %6s %9s %9s", "kernel", "count", "ms", "%", "GB/s*", "GFLOP/s")
         for kind in order {
             k := kinds[kind]
