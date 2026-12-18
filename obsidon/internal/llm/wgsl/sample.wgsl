@@ -7,12 +7,20 @@
 // Decisions: Choices[row * 16] = count > 0 restricts the row to the tokens
 // Choices[row * 16 + 1 ..]: argmax (or Gumbel-max at the temperature) among
 // them, and Probs[row * 16 + j] = their softmax (temperature 1).
+// Penalties first (Pen[row * 512] = count, repeat, 0, 0, then count pairs of
+// token (bit 31: seen) and a value to subtract; gpu.odin Penalty_Row): a seen
+// token's logit is divided by the repeat penalty (multiplied when negative),
+// every listed one loses its value, in place, before the max and the sampling.
 
-@group(0) @binding(2) var<storage, read> L: array<f32>;
+@group(0) @binding(2) var<storage, read_write> L: array<f32>;
 @group(0) @binding(3) var<storage, read> Samp: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> Tokens: array<u32>;
 @group(0) @binding(5) var<storage, read> Choices: array<u32>;
 @group(0) @binding(6) var<storage, read_write> Probs: array<f32>;
+@group(0) @binding(7) var<storage, read> Pen: array<u32>;
+
+const PEN_STRIDE: u32 = 512u;
+const PEN_HEADER: u32 = 4u;
 
 var<workgroup> red_v: array<f32, 256>;
 var<workgroup> red_i: array<u32, 256>;
@@ -31,6 +39,20 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let temperature = bitcast<f32>(s.x);
     let min_p = bitcast<f32>(s.y);
     let salt = hash(s.z ^ hash(s.w));
+
+    let pb = r * PEN_STRIDE;
+    let pn = min(Pen[pb], (PEN_STRIDE - PEN_HEADER) / 2u);
+    let repeat = bitcast<f32>(Pen[pb + 1u]);
+    for (var j = li; j < pn; j += 256u) {
+        let e = Pen[pb + PEN_HEADER + 2u * j];
+        let t = e & 0x7fffffffu;
+        var l = L[base + t];
+        if ((e & 0x80000000u) != 0u) {
+            l = select(l * repeat, l / repeat, l > 0.0);
+        }
+        L[base + t] = l - bitcast<f32>(Pen[pb + PEN_HEADER + 2u * j + 1u]);
+    }
+    storageBarrier();
 
     var m = -3.0e38;
     for (var i = li; i < P.n; i += 256u) {

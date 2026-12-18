@@ -131,6 +131,7 @@ Gpu_Context :: struct {
     samp:      wgpu.Buffer, // vec4<u32> per output row: temperature, min_p, seed, step (sample.wgsl)
     tokens:    wgpu.Buffer, // u32 per output row: the sampled token
     choices:   wgpu.Buffer, // CHOICE_STRIDE u32 per output row: count, then the allowed tokens (decisions)
+    penalties: wgpu.Buffer, // PENALTY_STRIDE u32 per output row: seen tokens and the penalties (sample.wgsl)
     probs:     wgpu.Buffer, // CHOICE_STRIDE f32 per output row: the allowed tokens' probabilities
     cycles:    wgpu.Buffer, // RoPE: inv_freq / 2pi
     params:    wgpu.Buffer,
@@ -358,6 +359,7 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
     c.samp = make_storage(c, "llm sampling", R * 16)
     c.tokens = make_storage(c, "llm tokens", R * 4)
     c.choices = make_storage(c, "llm choices", R * CHOICE_STRIDE * 4)
+    c.penalties = make_storage(c, "llm penalties", slots * PENALTY_STRIDE * 4)
     c.probs = make_storage(c, "llm choice probs", R * CHOICE_STRIDE * 4)
     // Params: one 256-byte slot per dispatch (bind groups point into it, so
     // it exists first; sized generously, checked in add_dispatch).
@@ -428,7 +430,7 @@ gpu_context_create :: proc(m: ^Model, max_rows: int, slots: int, n_ctx: int) -> 
     }
     add_matmul(c, "logits", output, c.h_out, c.logits, ROWS_OUT)
     add_dispatch(c, "sample", get_pipeline(c, "sample", ""), {n = u32(hp.n_vocab)}, .Workgroups, ROWS_OUT, 1,
-        {nil, c.logits, c.samp, c.tokens, c.choices, c.probs}, 0, f64(hp.n_vocab) * 8)
+        {nil, c.logits, c.samp, c.tokens, c.choices, c.probs, c.penalties}, 0, f64(hp.n_vocab) * 8)
     wgpu.QueueWriteBuffer(renderer.get_queue(), c.params, 0, raw_data(c.params_cpu), uint(len(c.params_cpu)))
     return c, true
 }
@@ -459,7 +461,7 @@ gpu_context_destroy :: proc(c: ^Gpu_Context) {
         }
     }
     for b in ([]wgpu.Buffer{c.x, c.h, c.q, c.k, c.v, c.attn, c.gate, c.up, c.x_out, c.h_out, c.logits,
-                            c.info, c.rows, c.out_index, c.samp, c.tokens, c.choices, c.probs, c.cycles, c.params}) {
+                            c.info, c.rows, c.out_index, c.samp, c.tokens, c.choices, c.probs, c.penalties, c.cycles, c.params}) {
         release(b)
     }
     for l in 0..<MAX_LAYERS {
@@ -485,13 +487,23 @@ CHOICE_STRIDE :: 16
 MAX_CHOICES   :: CHOICE_STRIDE - 1
 Choice_Row    :: [CHOICE_STRIDE]u32
 
+// Penalties of an output row (sample.wgsl): [count, repeat penalty (f32 bits),
+// 0, 0, then count pairs of (token | PENALTY_SEEN for the repeat penalty, f32
+// bits of a value to subtract)]. count 0 = none.
+PENALTY_SEEN       :: u32(1) << 31
+PENALTY_HEADER     :: 4
+PENALTY_STRIDE     :: 512
+MAX_PENALTY_TOKENS :: (PENALTY_STRIDE - PENALTY_HEADER) / 2
+Penalty_Row        :: [PENALTY_STRIDE]u32
+
 // Uploads a pass's row table. `outputs` lists the rows (indices into `rows`)
 // that get logits, in the order of the logits rows; `sampling` (optional) has
 // one entry per output (none: argmax), `choices` (optional) the allowed tokens
 // per output (none: any). The upload is a queue write that lands before the
 // next submit: a pass may span several submits, but its tables must not be
 // uploaded again until it finished.
-gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int, sampling: []Sample_Row = nil, choices: []Choice_Row = nil) {
+gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int, sampling: []Sample_Row = nil, choices: []Choice_Row = nil,
+                        penalties: []Penalty_Row = nil) {
     assert(len(rows) > 0 && len(rows) <= c.max_rows && len(outputs) <= len(rows) && len(outputs) <= c.slots)
     queue := renderer.get_queue()
     info := [4]u32{u32(len(rows)), u32(len(outputs)), 0, 0}
@@ -514,6 +526,15 @@ gpu_pass_upload :: proc(c: ^Gpu_Context, rows: []Pass_Row, outputs: []int, sampl
         allowed := make([]Choice_Row, len(outputs), context.temp_allocator)
         copy(allowed, choices)
         wgpu.QueueWriteBuffer(queue, c.choices, 0, raw_data(allowed), uint(len(allowed) * size_of(Choice_Row)))
+        // Penalties: only the header of rows without any (most passes), whole rows otherwise.
+        for i in 0..<len(outputs) {
+            if i < len(penalties) && penalties[i][0] > 0 {
+                wgpu.QueueWriteBuffer(queue, c.penalties, u64(i * size_of(Penalty_Row)), &penalties[i], size_of(Penalty_Row))
+            } else {
+                none := [PENALTY_HEADER]u32{}
+                wgpu.QueueWriteBuffer(queue, c.penalties, u64(i * size_of(Penalty_Row)), &none, size_of(none))
+            }
+        }
     }
 }
 

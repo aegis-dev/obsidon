@@ -13,7 +13,7 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
     `shader.odin` (built-in shaders, `shader_rebuild`), `material.odin` (+ post effects)
   - `hotreload.odin` (engine state handoff), `args_*.odin` (`command_line_args`, works inside DLLs)
   - `llm.odin` embedded language models (`llm_load` a GGUF file, `llm_info`, `llm_destroy`, `llm_tokenize`,
-    `llm_detokenize`, `llm_chat_prompt`, `llm_chat_prompt_turns` (a conversation: `Llm_Turn` user / assistant turns); requests: `llm_generate` queues and returns at once, `llm_status`,
+    `llm_detokenize`, `llm_chat_prompt`, `llm_chat_prompt_turns` (a conversation: `Llm_Turn` user / assistant turns); requests: `llm_generate` queues and returns at once (`Llm_Params`: temperature, min_p, seed; penalties on seen tokens - `repeat_penalty`, `presence_penalty`, `frequency_penalty` over the reply, `penalty_text` and the prompt's last `penalty_last_n` tokens - and DRY `dry_multiplier` / `dry_base` / `dry_allowed_length` against continuing copied runs; built per output row on the CPU, applied in `sample.wgsl`), `llm_status`,
     `llm_text` (streams), `llm_cancel`, `llm_release`, `llm_stats`, `llm_set_frame_budget`,
     `llm_set_adaptive_budget` (up to a ceiling while frames stay within a slowdown of the idle frame time); decisions:
     `llm_decide` (one pass over the prompt, the answer restricted to the first tokens of up to 15 answers such
@@ -61,14 +61,14 @@ It grew out of a 2D engine: keep the same "small API, no ceremony" style when ex
   `--reference-test=examples/llm/reference_qwen3.json`: the CPU forward pass vs llama.cpp in f32, recorded by
   `make_reference_cases.py`; `--gpu-test=examples/llm/reference_qwen3.json`: the GPU pass, the same way, plus
   batching checks; `--schedule-test=examples/llm/reference_qwen3.json [--budget=MS]`: requests through the
-  frame scheduler while frames run - exact texts (llama.cpp's, recorded on Q8_0: use that model), seeds, cancel,
+  frame scheduler while frames run - exact texts (llama.cpp's, recorded on Q8_0: use that model), seeds, cancel, penalties (presence, penalty text, DRY on a looping prompt),
   frame times, GPU ms per frame, frames waiting for tokens;
   `--decide-test=FILE.json [--decide-out=FILE.json]`: one-pass decisions on lettered cases (system, user, answers,
   accept), accuracy per track, position bias, a cross-check against unrestricted greedy tokens (`--cross-checks=N`,
   0 for pure latency), speed; `--no-f16`: f32 prompt tiles (the strict tolerances: `--gpu-test` must stay within
   0.02 nats of llama.cpp in f32; with f16 tiles 0.06); `--gpu-vs-cpu=examples/llm/reference_qwen3.json`: the GPU pass against the CPU
   reference on the loaded model's own weights (any format: checks the GPU decoders); `--prefix-test=FILE.json`: 16 cases one after another without / with prefix reuse
-  (same answers, fewer prompt tokens); `--chat-test=FILE.json`: written replies to conversations (system, turns, samples, max_tokens, prefill) for prompt work; `--dot4-bench`: packed int8 dot vs f16 / f32 FMA rate of this GPU;
+  (same answers, fewer prompt tokens); `--chat-test=FILE.json`: written replies to conversations (system, turns, samples, max_tokens, prefill, penalties: repeat_penalty / presence_penalty / frequency_penalty / penalty_text / dry_multiplier / dry_base / dry_allowed_length) for prompt work; `--dot4-bench`: packed int8 dot vs f16 / f32 FMA rate of this GPU;
   `--shader-check=FILE.wgsl`: does a WGSL compute shader compile here; `--profile`: GPU time per kernel kind for passes of 1 .. 256 rows (timestamps per
   dispatch) - the first thing to run before touching a kernel)
 - `hotreload/` — host program that runs a game DLL and swaps in rebuilt versions

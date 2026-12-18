@@ -616,6 +616,7 @@ Schedule_Test :: struct {
     greedy:       [dynamic]obsidon.Llm_Request,
     seeded:       [3]obsidon.Llm_Request, // seed 7, seed 7, seed 8
     cancelled:    obsidon.Llm_Request,
+    penalized:    [4]obsidon.Llm_Request, // greedy, huge penalties: presence / + text / DRY on a loop / DRY + text
     baseline:     [dynamic]f64, // frame times (ms)
     inference:    [dynamic]f64,
     gpu_slices:   [dynamic]f64, // measured GPU ms of inference slices (sampled per frame)
@@ -623,6 +624,7 @@ Schedule_Test :: struct {
 }
 
 BASELINE_FRAMES :: 120
+PENALTY_TEXT :: "I sell rare minerals, fuel cells and ship parts to traders across the sector."
 SCHEDULE_TIMEOUT_FRAMES :: 60 * 120
 
 percentile :: proc(values: []f64, p: f64) -> f64 {
@@ -660,9 +662,17 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
         t.seeded[1] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0.8, min_p = 0.05, seed = 7})
         t.seeded[2] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0.8, min_p = 0.05, seed = 8})
         t.cancelled = obsidon.llm_generate(model, chat, {max_tokens = 200, temperature = 0.8, seed = 9})
+        t.penalized[0] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0, presence_penalty = 1000})
+        t.penalized[1] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0, presence_penalty = 1000,
+            penalty_text = PENALTY_TEXT})
+        // DRY: case 3's greedy reply loops ("the reactor is still under maintenance...").
+        loop_prompt := t.cases[3].prompt if len(t.cases) > 3 else chat
+        t.penalized[2] = obsidon.llm_generate(model, loop_prompt, {max_tokens = 40, temperature = 0, dry_multiplier = 1000})
+        t.penalized[3] = obsidon.llm_generate(model, chat, {max_tokens = 40, temperature = 0, dry_multiplier = 1000,
+            penalty_text = PENALTY_TEXT})
         t.start_time = time.now()
         t.started = true
-        fmt.printfln("schedule test: %d requests queued (%d sequence slots)", len(t.greedy) + 4, model.settings.max_sequences)
+        fmt.printfln("schedule test: %d requests queued (%d sequence slots)", len(t.greedy) + 8, model.settings.max_sequences)
         return false
     }
     append(&t.inference, dt)
@@ -680,6 +690,7 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
     all_done := finished(t.cancelled)
     for r in t.greedy do all_done = all_done && finished(r)
     for r in t.seeded do all_done = all_done && finished(r)
+    for r in t.penalized do all_done = all_done && finished(r)
     if !all_done && t.frame < SCHEDULE_TIMEOUT_FRAMES {
         if t.frame % 120 == 0 {
             st := obsidon.llm_stats(model)
@@ -718,6 +729,46 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
         fmt.printfln("schedule test: cancelled request is %v", obsidon.llm_status(t.cancelled))
         ok = false
     }
+    // Penalties: the reply's tokens (re-tokenized) never repeat, and the second
+    // reply holds none of the penalty text's tokens.
+    {
+        p0, p1 := obsidon.llm_text(t.penalized[0]), obsidon.llm_text(t.penalized[1])
+        toks0 := obsidon.llm_tokenize(model, p0, context.temp_allocator)
+        toks1 := obsidon.llm_tokenize(model, p1, context.temp_allocator)
+        banned := obsidon.llm_tokenize(model, PENALTY_TEXT, context.temp_allocator)
+        repeats, copied := 0, 0
+        for tk, i in toks0 {
+            if slice.contains(toks0[:i], tk) do repeats += 1
+        }
+        for tk in toks1 {
+            if slice.contains(banned, tk) do copied += 1
+        }
+        fmt.printfln("schedule test: presence penalty: %q - %d repeated tokens", p0, repeats)
+        fmt.printfln("schedule test: penalty text: %q - %d tokens of the text", p1, copied)
+        // DRY (allowed length 2): no run of 3 tokens repeated in the reply / taken from the text.
+        p2, p3 := obsidon.llm_text(t.penalized[2]), obsidon.llm_text(t.penalized[3])
+        runs := proc(a, b: []obsidon.Llm_Token, self: bool) -> int {
+            n := 0
+            for i in 0..<max(len(a) - 2, 0) {
+                for j in 0..<max(len(b) - 2, 0) {
+                    if (!self || j < i) && a[i] == b[j] && a[i + 1] == b[j + 1] && a[i + 2] == b[j + 2] {
+                        n += 1
+                        break
+                    }
+                }
+            }
+            return n
+        }
+        toks2 := obsidon.llm_tokenize(model, p2, context.temp_allocator)
+        toks3 := obsidon.llm_tokenize(model, p3, context.temp_allocator)
+        loops, taken := runs(toks2, toks2, true), runs(toks3, banned, false)
+        fmt.printfln("schedule test: DRY on a looping prompt: %q - %d repeated 3-token runs", p2, loops)
+        fmt.printfln("schedule test: DRY + penalty text: %q - %d 3-token runs of the text", p3, taken)
+        if repeats > 0 || copied > 0 || loops > 0 || taken > 0 || p0 == "" || p1 == "" || p2 == "" || p3 == "" {
+            fmt.println("schedule test: penalties FAIL")
+            ok = false
+        }
+    }
     seconds := time.duration_seconds(time.since(t.start_time))
     st := obsidon.llm_stats(model)
     fmt.printfln("schedule test: %d tokens generated, %d prompt tokens, %d passes in %.1f s (%d frames): %.1f tokens/s; budget %.1f ms, last measured slice %.2f ms",
@@ -733,6 +784,7 @@ schedule_test_update :: proc(scene: ^Bench_Scene) -> bool {
     for r in t.greedy do obsidon.llm_release(r)
     for r in t.seeded do obsidon.llm_release(r)
     obsidon.llm_release(t.cancelled)
+    for r in t.penalized do obsidon.llm_release(r)
     fmt.printfln("schedule test: %s", "PASS" if ok else "FAIL")
     scene.failed = !ok
     return true
@@ -1328,6 +1380,14 @@ Chat_Case :: struct {
     samples:    int, // default 3
     max_tokens: int, // default 60
     prefill:    string, // the reply's first words, written for the model (it continues)
+    // Penalties (Llm_Params): on the reply's own tokens and those of penalty_text
+    repeat_penalty:    f32,
+    presence_penalty:  f32,
+    frequency_penalty: f32,
+    penalty_text:      string,
+    dry_multiplier:     f32,
+    dry_base:           f32,
+    dry_allowed_length: int,
 }
 
 Chat_Test :: struct {
@@ -1361,6 +1421,13 @@ chat_test_update :: proc(scene: ^Bench_Scene) -> bool {
                 params := obsidon.LLM_DEFAULT_PARAMS
                 params.max_tokens = c.max_tokens if c.max_tokens > 0 else 60
                 params.seed = u64(k + 1)
+                params.repeat_penalty = c.repeat_penalty
+                params.presence_penalty = c.presence_penalty
+                params.frequency_penalty = c.frequency_penalty
+                params.penalty_text = c.penalty_text
+                params.dry_multiplier = c.dry_multiplier
+                params.dry_base = c.dry_base
+                params.dry_allowed_length = c.dry_allowed_length
                 append(&t.requests, obsidon.llm_generate(model, prompt, params))
                 append(&t.owner, i)
             }

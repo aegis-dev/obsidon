@@ -53,6 +53,22 @@ Params :: struct {
     temperature: f32, // 0: always the most likely token
     min_p:       f32, // drop tokens less likely than min_p x the best one
     seed:        u64,
+    // Penalties on tokens already seen (applied to the logits before the
+    // temperature, like llama.cpp; not for decisions). Seen: the reply so far,
+    // the tokens of `penalty_text` and the last `penalty_last_n` prompt tokens -
+    // at most MAX_PENALTY_TOKENS different ones, the reply's first.
+    repeat_penalty:    f32,    // > 1: a seen token's logit is divided by it (positive) or multiplied (negative); 0 / 1: off
+    presence_penalty:  f32,    // subtracted once from a seen token's logit
+    frequency_penalty: f32,    // subtracted per time a token was seen
+    penalty_last_n:    int,    // the prompt's last N tokens count as seen (0: none)
+    penalty_text:      string, // text the reply shouldn't copy (tokenized when queued; not kept)
+    // DRY ("don't repeat yourself", llama.cpp's): a token that would continue a
+    // run of n >= dry_allowed_length tokens repeated from the reply so far or
+    // penalty_text loses dry_multiplier x dry_base^(n - dry_allowed_length) -
+    // common words stay free, copied phrases get cut off after a few tokens.
+    dry_multiplier:     f32, // 0: off (llama.cpp suggests 0.8)
+    dry_base:           f32, // 0: 1.75
+    dry_allowed_length: int, // 0: 2
 }
 
 DEFAULT_PARAMS :: Params{max_tokens = 128, temperature = 0.7, min_p = 0.05}
@@ -71,6 +87,7 @@ Request :: struct {
     choices:     [dynamic]Token,
     choice:      int,  // index into choices once done, else -1
     probs:       [MAX_CHOICES]f32,
+    penalty:     [dynamic]Token, // the tokens of params.penalty_text
 }
 
 Handle :: struct {
@@ -205,6 +222,7 @@ scheduler_destroy :: proc(s: ^Scheduler) {
         delete(r.output)
         delete(r.text)
         delete(r.choices)
+        delete(r.penalty)
     }
     delete(s.requests)
     delete(s.queue)
@@ -278,6 +296,11 @@ queue_request :: proc(m: ^Model, prompt: string, params: Params, answers: []stri
     clear(&r.output)
     clear(&r.text)
     clear(&r.choices)
+    clear(&r.penalty)
+    r.params.penalty_text = ""
+    if params.penalty_text != "" {
+        tokenize(&m.tokenizer, params.penalty_text, &r.penalty, add_bos = false)
+    }
     r.choice = -1
     r.probs = {}
     r.prompt_done = 0
@@ -548,6 +571,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
     clear(&s.output_req)
     sampling := make([dynamic]Sample_Row, context.temp_allocator)
     choices := make([dynamic]Choice_Row, context.temp_allocator)
+    penalties := make([dynamic]Penalty_Row, context.temp_allocator)
 
     // Generating requests first (one row each, latency), then prompt chunks.
     for pass_kind in 0..<2 {
@@ -560,7 +584,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
             if pass_kind == 0 && prompt_left == 0 {
                 pos := len(r.prompt) + len(r.output) - 1
                 append(&s.rows, Pass_Row{token = r.output[len(r.output) - 1], pos = pos, slot = slot})
-                add_output(s, r, index, len(s.rows) - 1, &sampling, &choices)
+                add_output(m, s, r, index, len(s.rows) - 1, &sampling, &choices, &penalties)
             } else if pass_kind == 1 && prompt_left > 0 {
                 n := min(prompt_left, PASS_ROWS - len(s.rows))
                 for i in 0..<n {
@@ -568,7 +592,7 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
                     append(&s.rows, Pass_Row{token = r.prompt[p], pos = p, slot = slot})
                 }
                 if n == prompt_left { // the prompt's last token: sample the first reply token
-                    add_output(s, r, index, len(s.rows) - 1, &sampling, &choices)
+                    add_output(m, s, r, index, len(s.rows) - 1, &sampling, &choices, &penalties)
                 }
             }
         }
@@ -576,13 +600,14 @@ start_pass :: proc(m: ^Model, s: ^Scheduler) {
     if len(s.rows) == 0 {
         return
     }
-    gpu_pass_upload(s.gpu, s.rows[:], s.outputs[:], sampling[:], choices[:])
+    gpu_pass_upload(s.gpu, s.rows[:], s.outputs[:], sampling[:], choices[:], penalties[:])
     s.next_dispatch = 0
     s.phase = .Encoding
 }
 
 @(private)
-add_output :: proc(s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^[dynamic]Sample_Row, choices: ^[dynamic]Choice_Row) {
+add_output :: proc(m: ^Model, s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^[dynamic]Sample_Row,
+                   choices: ^[dynamic]Choice_Row, penalties: ^[dynamic]Penalty_Row) {
     append(&s.outputs, row)
     append(&s.output_req, index)
     append(sampling, Sample_Row{
@@ -597,6 +622,104 @@ add_output :: proc(s: ^Scheduler, r: ^Request, index: int, row: int, sampling: ^
         allowed[1 + i] = u32(t)
     }
     append(choices, allowed)
+    append(penalties, penalty_row(m, r))
+}
+
+// The penalized tokens of a generating request (Params.repeat_penalty & co.):
+// the seen ones - the reply first, then the penalty text, then the prompt's
+// tail - marked for the repeat penalty, with presence + frequency + DRY folded
+// into one value to subtract; end-of-turn tokens never (the reply must stop).
+@(private)
+penalty_row :: proc(m: ^Model, r: ^Request) -> (row: Penalty_Row) {
+    p := r.params
+    seen_on := (p.repeat_penalty > 0 && p.repeat_penalty != 1) || p.presence_penalty != 0 || p.frequency_penalty != 0
+    if (!seen_on && p.dry_multiplier <= 0) || len(r.choices) > 0 {
+        return
+    }
+    row[1] = transmute(u32)(p.repeat_penalty if p.repeat_penalty > 0 else 1)
+    Entry :: struct {
+        token: Token,
+        seen:  bool,
+        sub:   f32, // subtracted from the logit
+    }
+    entries := make([dynamic]Entry, context.temp_allocator)
+    entry :: proc(entries: ^[dynamic]Entry, t: Token) -> ^Entry {
+        for &e in entries {
+            if e.token == t {
+                return &e
+            }
+        }
+        if len(entries) >= MAX_PENALTY_TOKENS {
+            return nil
+        }
+        append(entries, Entry{token = t})
+        return &entries[len(entries) - 1]
+    }
+    stop :: proc(m: ^Model, t: Token) -> bool {
+        return t == m.tokenizer.eos || t == m.tokenizer.eot || t < 0
+    }
+    if p.dry_multiplier > 0 {
+        dry(m, r, &entries)
+    }
+    if seen_on {
+        sources := [3][]Token{r.output[:], r.penalty[:], r.prompt[max(len(r.prompt) - p.penalty_last_n, 0):]}
+        for src in sources {
+            for t in src {
+                if stop(m, t) {
+                    continue
+                }
+                if e := entry(&entries, t); e != nil {
+                    e.sub += p.frequency_penalty + (0 if e.seen else p.presence_penalty)
+                    e.seen = true
+                }
+            }
+        }
+    }
+    for e, i in entries {
+        row[PENALTY_HEADER + 2 * i] = u32(e.token) | (PENALTY_SEEN if e.seen else 0)
+        row[PENALTY_HEADER + 2 * i + 1] = transmute(u32)e.sub
+    }
+    row[0] = u32(len(entries))
+    return
+
+    // DRY: for every place in the reply / the penalty text where the reply's
+    // last n tokens occurred before, the token that followed them there.
+    dry :: proc(m: ^Model, r: ^Request, entries: ^[dynamic]Entry) {
+        p := r.params
+        base := p.dry_base if p.dry_base > 0 else 1.75
+        allowed := p.dry_allowed_length if p.dry_allowed_length > 0 else 2
+        out := r.output[:]
+        if len(out) == 0 {
+            return
+        }
+        DRY_MAX_MATCH :: 40
+        best := make(map[Token]int, 16, context.temp_allocator)
+        // src[j] follows a run src[j-n .. j-1] == the reply's last n tokens.
+        scan :: proc(src: []Token, out: []Token, self: bool, best: ^map[Token]int) {
+            for j in 1..<len(src) {
+                if self && j >= len(out) {
+                    break // the reply itself: only earlier positions
+                }
+                n := 0
+                for n < DRY_MAX_MATCH && n < j && n < len(out) && src[j - 1 - n] == out[len(out) - 1 - n] {
+                    n += 1
+                }
+                if n > 0 && n > best[src[j]] {
+                    best[src[j]] = n
+                }
+            }
+        }
+        scan(r.penalty[:], out, false, &best)
+        scan(out, out, true, &best)
+        for t, n in best {
+            if n < allowed || stop(m, t) {
+                continue
+            }
+            if e := entry(entries, t); e != nil {
+                e.sub += p.dry_multiplier * math.pow(base, f32(n - allowed))
+            }
+        }
+    }
 }
 
 // Encodes the next dispatches of the pass that fit this frame's budget and
